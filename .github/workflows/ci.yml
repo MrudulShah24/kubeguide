@@ -1,0 +1,114 @@
+name: KubeGuide CI
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+jobs:
+  unit-tests:
+    name: Offline Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run offline pytest suite
+        run: pytest -v
+
+  detect-eval-changes:
+    name: Detect Eval Gate Trigger
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    outputs:
+      should_run_eval: ${{ steps.check.outputs.should_run_eval }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if app/ or data/ changed
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run_eval=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only HEAD~1 HEAD)
+          else
+            CHANGED=$(git ls-files)
+          fi
+          if echo "$CHANGED" | grep -qE '^(app/|data/)'; then
+            echo "should_run_eval=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run_eval=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  golden-eval-gate:
+    name: Golden Evaluation Gate
+    runs-on: ubuntu-latest
+    needs: [unit-tests, detect-eval-changes]
+    if: |
+      github.event_name != 'pull_request' &&
+      needs.detect-eval-changes.outputs.should_run_eval == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Start Qdrant via Docker Compose
+        run: docker compose up -d qdrant
+
+      - name: Wait for Qdrant readiness
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:6333/collections >/dev/null; then
+              echo "Qdrant is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Qdrant failed to become ready"
+          exit 1
+
+      - name: Ingest curated runbooks into Qdrant
+        run: |
+          python -c "from app.config import get_settings; from app.ingest import ingest_runbooks; print(ingest_runbooks(get_settings()))"
+
+      - name: Run Golden Evaluation Gate (hybrid_rerank)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          QDRANT_URL: http://localhost:6333
+        run: python -m evals.run_eval --mode hybrid_rerank
+
+      - name: Upload evaluation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-eval-reports
+          path: |
+            evals/report.json
+            evals/reports/
+          if-no-files-found: ignore

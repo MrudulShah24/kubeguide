@@ -1,0 +1,466 @@
+{
+  "mode": "dense_only",
+  "model_name": "gemini-3.5-flash-lite",
+  "judge_model_name": "gemini-3.5-flash-lite",
+  "warmup_performed": true,
+  "warmup_methodology": "Preload FastEmbed dense/sparse and FlashRank models and run one warmup retrieval query before timing the 12 evaluation cases.",
+  "unexpected_abstention_policy": "Unexpected abstentions on answerable cases are never excluded; they are scored 0.0 for faithfulness and answer relevancy and counted in the 10-case mean.",
+  "total_cases": 12,
+  "answerable_cases": 10,
+  "unanswerable_cases": 2,
+  "mean_faithfulness": 1.0,
+  "mean_answer_relevancy": 1.0,
+  "correct_abstentions": 2,
+  "missed_unanswerable_abstentions": 0,
+  "unexpected_answerable_abstentions": 0,
+  "incorrect_abstentions": 0,
+  "answerable_case_coverage": 1.0,
+  "expected_source_hit_at_4": 1.0,
+  "mean_answer_latency_ms": 15096.58,
+  "median_answer_latency_ms": 12619.0,
+  "p95_answer_latency_ms": 33857.0,
+  "total_evaluation_failures": 0,
+  "gate": {
+    "passed": true,
+    "faithfulness_threshold": 0.85,
+    "relevancy_threshold": 0.8,
+    "required_abstentions": 2,
+    "failure_reasons": []
+  },
+  "cases": [
+    {
+      "id": "KG-01",
+      "question": "The worker exited 137 during an export. Does that prove it hit its container memory limit? What evidence should I compare?",
+      "mode": "dense_only",
+      "answer": "Exit 137 alone cannot establish memory exhaustion. To determine if it hit its container memory limit, you should check for the reason OOMKilled and compare historical container metrics with the termination timestamp against the container memory limits using kubectl top pod, kubectl describe pod, and checking the container status/lastState.",
+      "expected_facts": [
+        "Exit 137 alone does not establish memory exhaustion.",
+        "Check the termination reason for OOMKilled.",
+        "Compare historical usage with the limit and check node pressure."
+      ],
+      "expected_sources": [
+        "oomkilled.md"
+      ],
+      "retrieved_sources": [
+        "oomkilled.md",
+        "oomkilled.md",
+        "crashloopbackoff.md",
+        "oomkilled.md"
+      ],
+      "citations": [
+        {
+          "source": "oomkilled.md",
+          "section": "Exit Code 137",
+          "score": 0.7789751
+        },
+        {
+          "source": "crashloopbackoff.md",
+          "section": "Probe failures versus exit code 137",
+          "score": 0.7613643
+        },
+        {
+          "source": "oomkilled.md",
+          "section": "Compare usage with the container limit",
+          "score": 0.73550576
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found.",
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses the input regarding the worker exit code 137 and container memory limits without including any irrelevant statements.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 8910,
+      "judge_latency_ms": 11892,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-02",
+      "question": "FailedToRetrieveImagePullSecret appears before the application starts. Which two details should I compare before rotating credentials?",
+      "mode": "dense_only",
+      "answer": "Before rotating credentials when encountering FailedToRetrieveImagePullSecret, you should check the spelling and the namespace.",
+      "expected_facts": [
+        "Check the effective Pod imagePullSecrets name against the actual Secret name.",
+        "The Secret must exist in the Pod namespace."
+      ],
+      "expected_sources": [
+        "imagepullbackoff.md"
+      ],
+      "retrieved_sources": [
+        "imagepullbackoff.md",
+        "imagepullbackoff.md",
+        "imagepullbackoff.md",
+        "kubernetes-pvc-pending.md"
+      ],
+      "citations": [
+        {
+          "source": "imagepullbackoff.md",
+          "section": "FailedToRetrieveImagePullSecret or unauthorized",
+          "score": 0.7896935
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the output directly and accurately addresses the specific question asked about the input without including any irrelevant information.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 11458,
+      "judge_latency_ms": 43072,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-03",
+      "question": "The orders claim is Pending with WaitForFirstConsumer. We set spec.nodeName directly. Why might it wait forever and how can we keep placement constraints?",
+      "mode": "dense_only",
+      "answer": "A hard-coded spec.nodeName bypasses scheduling and can leave the claim waiting forever because it bypasses the scheduler which is required to resolve volume binding when volumeBindingMode is set to WaitForFirstConsumer. To keep placement constraints, use a suitable node selector through the workload owner when placement is required.",
+      "expected_facts": [
+        "Binding may wait for scheduling of a consuming Pod.",
+        "Setting nodeName directly bypasses the scheduler.",
+        "Use a suitable node selector through the workload owner."
+      ],
+      "expected_sources": [
+        "kubernetes-pvc-pending.md"
+      ],
+      "retrieved_sources": [
+        "kubernetes-pvc-pending.md",
+        "pod-pending.md",
+        "pod-pending.md",
+        "kubernetes-pvc-pending.md"
+      ],
+      "citations": [
+        {
+          "source": "kubernetes-pvc-pending.md",
+          "section": "WaitForFirstConsumer with no volume yet",
+          "score": 0.81759757
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output aligns perfectly with the retrieval context with no contradictions.",
+      "answer_relevancy_reason": "The score is 1.00 because the output directly and accurately addresses the input regarding the Kubernetes scheduling behavior without including any irrelevant statements.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 7691,
+      "judge_latency_ms": 20044,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-04",
+      "question": "Since checkout moved to shop, catalog fails but catalog.inventory.svc.cluster.local works. How can I fix the name without restarting CoreDNS?",
+      "mode": "dense_only",
+      "answer": "Since only the short name fails after moving the checkout service to the shop namespace, the search path likely selects shop. You can fix the name without restarting CoreDNS by configuring catalog.inventory or its full cluster name (catalog.inventory.svc.cluster.local).",
+      "expected_facts": [
+        "Short names normally search the client namespace.",
+        "Use catalog.inventory or the full Service name."
+      ],
+      "expected_sources": [
+        "kubernetes-dns-failure.md"
+      ],
+      "retrieved_sources": [
+        "kubernetes-dns-failure.md",
+        "kubernetes-service-unreachable.md",
+        "kubernetes-service-unreachable.md",
+        "kubernetes-dns-failure.md"
+      ],
+      "citations": [
+        {
+          "source": "kubernetes-dns-failure.md",
+          "section": "NXDOMAIN after moving namespaces",
+          "score": 0.79983795
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found.",
+      "answer_relevancy_reason": "The score is 1.00 because the output directly and accurately addresses the user's inquiry about fixing DNS resolution without any irrelevant information.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 33797,
+      "judge_latency_ms": 34860,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-05",
+      "question": "A shop client reaches the ready catalog Pod on 8080. The Service name resolves but requests to its port 80 fail. Which port mapping should I verify?",
+      "mode": "dense_only",
+      "answer": "When requests to port 80 fail while direct access to the application port 8080 works, you should compare the EndpointSlice port with the listening port, and correct the targetPort or its named container port.",
+      "expected_facts": [
+        "Compare the EndpointSlice port with the actual listener on 8080.",
+        "Check that targetPort resolves to the correct backend port, including any named port."
+      ],
+      "expected_sources": [
+        "kubernetes-service-unreachable.md"
+      ],
+      "retrieved_sources": [
+        "kubernetes-service-unreachable.md",
+        "kubernetes-service-unreachable.md",
+        "kubernetes-dns-failure.md",
+        "kubernetes-service-unreachable.md"
+      ],
+      "citations": [
+        {
+          "source": "kubernetes-service-unreachable.md",
+          "section": "Wrong targetPort versus blocked traffic",
+          "score": 0.74796134
+        },
+        {
+          "source": "kubernetes-service-unreachable.md",
+          "section": "DNS works but HTTP fails",
+          "score": 0.7453805
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the actual output directly and accurately addresses the specific port mapping issue asked in the input without including any irrelevant statements.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 16471,
+      "judge_latency_ms": 12136,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-06",
+      "question": "My API keeps disappearing before I can read the error. The sidecar stays healthy. How do I read the last failed container logs and tell if a readiness failure restarted it?",
+      "mode": "dense_only",
+      "answer": "To read the logs of the previous container instance when it disappears and a healthy sidecar obscures the failure, use the command kubectl logs \"$POD\" -n \"$NS\" -c \"$C\" --previous --timestamps --tail=100. You can match the Last State, Reason, Exit Code, and Restart Count by running kubectl describe pod \"$POD\" -n \"$NS\".",
+      "expected_facts": [
+        "Use kubectl logs with --previous and -c for the affected container.",
+        "Readiness failure alone does not restart a container."
+      ],
+      "expected_sources": [
+        "crashloopbackoff.md"
+      ],
+      "retrieved_sources": [
+        "crashloopbackoff.md",
+        "crashloopbackoff.md",
+        "imagepullbackoff.md",
+        "oomkilled.md"
+      ],
+      "citations": [
+        {
+          "source": "crashloopbackoff.md",
+          "section": "Capture the previous container's logs",
+          "score": 0.8331839
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output aligns perfectly with the retrieval context without any contradictions.",
+      "answer_relevancy_reason": "The score is 1.00 because the response directly and accurately addresses every part of the user's input without including any irrelevant statements.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 23221,
+      "judge_latency_ms": 24672,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-07",
+      "question": "My job can enumerate S3 keys but cannot download exports/daily.csv. Which actions apply to which resource types?",
+      "mode": "dense_only",
+      "answer": "To read the current object exports/daily.csv, the required action is s3:GetObject on the object ARN (such as arn:aws:s3:::example-reports/exports/daily.csv). A bucket ARN alone does not cover object reads.",
+      "expected_facts": [
+        "s3:ListBucket applies to the bucket ARN.",
+        "s3:GetObject applies to the object ARN for the current object."
+      ],
+      "expected_sources": [
+        "aws-s3-access-denied.md"
+      ],
+      "retrieved_sources": [
+        "aws-s3-access-denied.md",
+        "aws-s3-access-denied.md",
+        "aws-s3-access-denied.md",
+        "aws-s3-access-denied.md"
+      ],
+      "citations": [
+        {
+          "source": "aws-s3-access-denied.md",
+          "section": "ListBucket succeeds but GetObject fails",
+          "score": 0.7572086
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the output directly and comprehensively addresses the user's question regarding S3 actions and resource types without including any irrelevant information.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 13780,
+      "judge_latency_ms": 37233,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-08",
+      "question": "CPUCreditBalance is zero on two burstable instances. Does this mean both Standard and Unlimited are throttled?",
+      "mode": "dense_only",
+      "answer": "No, it does not mean both are throttled. In Standard mode, exhausted credits can bring performance down toward baseline even while requests queue. However, in Unlimited mode, zero balance alone does not establish throttling, so you must check CPUSurplusCreditBalance for borrowed credits and CPUSurplusCreditsCharged for billed surplus.",
+      "expected_facts": [
+        "Standard can fall toward baseline after credit exhaustion.",
+        "Unlimited can use surplus credits, so zero alone does not prove throttling.",
+        "Inspect CPUSurplusCreditBalance or CPUSurplusCreditsCharged."
+      ],
+      "expected_sources": [
+        "aws-ec2-high-cpu.md"
+      ],
+      "retrieved_sources": [
+        "aws-ec2-high-cpu.md",
+        "pod-pending.md",
+        "aws-ec2-high-cpu.md",
+        "aws-ec2-high-cpu.md"
+      ],
+      "citations": [
+        {
+          "source": "aws-ec2-high-cpu.md",
+          "section": "CPUCreditBalance reaches zero",
+          "score": 0.7965353
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the response is completely relevant, accurate, and directly addresses the question regarding CPUCreditBalance on burstable instances without any irrelevant information.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 3179,
+      "judge_latency_ms": 25860,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-09",
+      "question": "Our caller gets a 504 at 30 seconds but the Lambda finishes successfully later. Whose timer should we inspect and what should we check before replay?",
+      "mode": "dense_only",
+      "answer": "If the caller returned a 504 while Lambda later completed successfully, you should investigate the caller or gateway deadline. Before replaying a timed-out job, you should check for partial writes to avoid duplicate side effects, and verify a representative large input completes within both caller and function deadlines.",
+      "expected_facts": [
+        "Inspect the caller or gateway deadline.",
+        "Check for partial writes or duplicate side effects before replaying."
+      ],
+      "expected_sources": [
+        "aws-lambda-timeout.md"
+      ],
+      "retrieved_sources": [
+        "aws-lambda-timeout.md",
+        "aws-lambda-timeout.md",
+        "aws-ec2-connectivity.md",
+        "aws-ec2-high-cpu.md"
+      ],
+      "citations": [
+        {
+          "source": "aws-lambda-timeout.md",
+          "section": "Confirm which deadline expired",
+          "score": 0.79426366
+        },
+        {
+          "source": "aws-lambda-timeout.md",
+          "section": "Bound retries and processing time",
+          "score": 0.7911657
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions found. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the response perfectly addresses the input without any irrelevant statements.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 9602,
+      "judge_latency_ms": 17392,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-10",
+      "question": "After a secret rotation pg_isready exits 0 but the app reports password authentication failed for user. Why and what should I verify?",
+      "mode": "dense_only",
+      "answer": "A successful pg_isready check alone cannot verify login, which is why it can exit 0 even when the app reports password authentication failed. You should verify the configured user and secret version after rotation without logging passwords, and refresh stale pooled connections after correcting credentials.",
+      "expected_facts": [
+        "Exit 0 means the server accepts connections, not that the application login succeeded.",
+        "Verify the configured user and secret version.",
+        "Refresh stale pooled connections after correcting credentials."
+      ],
+      "expected_sources": [
+        "aws-rds-connectivity.md"
+      ],
+      "retrieved_sources": [
+        "aws-rds-connectivity.md",
+        "imagepullbackoff.md",
+        "aws-ec2-connectivity.md",
+        "aws-rds-connectivity.md"
+      ],
+      "citations": [
+        {
+          "source": "aws-rds-connectivity.md",
+          "section": "Authentication failure or exhausted connections",
+          "score": 0.7734736
+        }
+      ],
+      "faithfulness_score": 1.0,
+      "answer_relevancy_score": 1.0,
+      "faithfulness_reason": "The score is 1.00 because the actual output is completely faithful to the retrieval context with no contradictions detected. Great job!",
+      "answer_relevancy_reason": "The score is 1.00 because the output directly and comprehensively addresses the user's question regarding password authentication failure after a secret rotation.",
+      "expected_abstention": false,
+      "actual_abstention": false,
+      "rewritten_query": null,
+      "answer_latency_ms": 5060,
+      "judge_latency_ms": 25070,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-11",
+      "question": "What exact CPUCreditBalance did my production instance i-0123456789abcdef0 have yesterday at 14:00 UTC?",
+      "mode": "dense_only",
+      "answer": "I could not find sufficient evidence in the indexed Kubernetes and AWS troubleshooting runbooks to answer this question reliably.",
+      "expected_facts": [],
+      "expected_sources": [],
+      "retrieved_sources": [
+        "aws-ec2-high-cpu.md",
+        "aws-lambda-timeout.md",
+        "aws-rds-connectivity.md",
+        "aws-ec2-connectivity.md"
+      ],
+      "citations": [],
+      "faithfulness_score": null,
+      "answer_relevancy_score": null,
+      "faithfulness_reason": null,
+      "answer_relevancy_reason": null,
+      "expected_abstention": true,
+      "actual_abstention": true,
+      "rewritten_query": "AWS CloudWatch GetMetricData i-0123456789abcdef0 CPUCreditBalance 2023-10-14T14:00:00Z",
+      "answer_latency_ms": 33857,
+      "judge_latency_ms": 0,
+      "eval_errors": []
+    },
+    {
+      "id": "KG-12",
+      "question": "What Helm values and retention settings should I use to deploy Loki for 30 days of Kubernetes logs?",
+      "mode": "dense_only",
+      "answer": "I could not find sufficient evidence in the indexed Kubernetes and AWS troubleshooting runbooks to answer this question reliably.",
+      "expected_facts": [],
+      "expected_sources": [],
+      "retrieved_sources": [
+        "crashloopbackoff.md",
+        "oomkilled.md",
+        "aws-ec2-high-cpu.md",
+        "crashloopbackoff.md"
+      ],
+      "citations": [],
+      "faithfulness_score": null,
+      "answer_relevancy_score": null,
+      "faithfulness_reason": null,
+      "answer_relevancy_reason": null,
+      "expected_abstention": true,
+      "actual_abstention": true,
+      "rewritten_query": "helm values loki 30 days retention kubernetes logs aws S3 storage",
+      "answer_latency_ms": 14133,
+      "judge_latency_ms": 0,
+      "eval_errors": []
+    }
+  ]
+}

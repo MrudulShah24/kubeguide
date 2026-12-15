@@ -1,0 +1,140 @@
+[
+  {
+    "id": "KG-01",
+    "question": "The worker exited 137 during an export. Does that prove it hit its container memory limit? What evidence should I compare?",
+    "expected_facts": [
+      "Exit 137 alone does not establish memory exhaustion.",
+      "Check the termination reason for OOMKilled.",
+      "Compare historical usage with the limit and check node pressure."
+    ],
+    "expected_sources": [
+      "oomkilled.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-02",
+    "question": "FailedToRetrieveImagePullSecret appears before the application starts. Which two details should I compare before rotating credentials?",
+    "expected_facts": [
+      "Check the effective Pod imagePullSecrets name against the actual Secret name.",
+      "The Secret must exist in the Pod namespace."
+    ],
+    "expected_sources": [
+      "imagepullbackoff.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-03",
+    "question": "The orders claim is Pending with WaitForFirstConsumer. We set spec.nodeName directly. Why might it wait forever and how can we keep placement constraints?",
+    "expected_facts": [
+      "Binding may wait for scheduling of a consuming Pod.",
+      "Setting nodeName directly bypasses the scheduler.",
+      "Use a suitable node selector through the workload owner."
+    ],
+    "expected_sources": [
+      "kubernetes-pvc-pending.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-04",
+    "question": "Since checkout moved to shop, catalog fails but catalog.inventory.svc.cluster.local works. How can I fix the name without restarting CoreDNS?",
+    "expected_facts": [
+      "Short names normally search the client namespace.",
+      "Use catalog.inventory or the full Service name."
+    ],
+    "expected_sources": [
+      "kubernetes-dns-failure.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-05",
+    "question": "A shop client reaches the ready catalog Pod on 8080. The Service name resolves but requests to its port 80 fail. Which port mapping should I verify?",
+    "expected_facts": [
+      "Compare the EndpointSlice port with the actual listener on 8080.",
+      "Check that targetPort resolves to the correct backend port, including any named port."
+    ],
+    "expected_sources": [
+      "kubernetes-service-unreachable.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-06",
+    "question": "My API keeps disappearing before I can read the error. The sidecar stays healthy. How do I read the last failed container logs and tell if a readiness failure restarted it?",
+    "expected_facts": [
+      "Use kubectl logs with --previous and -c for the affected container.",
+      "Readiness failure alone does not restart a container."
+    ],
+    "expected_sources": [
+      "crashloopbackoff.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-07",
+    "question": "My job can enumerate S3 keys but cannot download exports/daily.csv. Which actions apply to which resource types?",
+    "expected_facts": [
+      "s3:ListBucket applies to the bucket ARN.",
+      "s3:GetObject applies to the object ARN for the current object."
+    ],
+    "expected_sources": [
+      "aws-s3-access-denied.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-08",
+    "question": "CPUCreditBalance is zero on two burstable instances. Does this mean both Standard and Unlimited are throttled?",
+    "expected_facts": [
+      "Standard can fall toward baseline after credit exhaustion.",
+      "Unlimited can use surplus credits, so zero alone does not prove throttling.",
+      "Inspect CPUSurplusCreditBalance or CPUSurplusCreditsCharged."
+    ],
+    "expected_sources": [
+      "aws-ec2-high-cpu.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-09",
+    "question": "Our caller gets a 504 at 30 seconds but the Lambda finishes successfully later. Whose timer should we inspect and what should we check before replay?",
+    "expected_facts": [
+      "Inspect the caller or gateway deadline.",
+      "Check for partial writes or duplicate side effects before replaying."
+    ],
+    "expected_sources": [
+      "aws-lambda-timeout.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-10",
+    "question": "After a secret rotation pg_isready exits 0 but the app reports password authentication failed for user. Why and what should I verify?",
+    "expected_facts": [
+      "Exit 0 means the server accepts connections, not that the application login succeeded.",
+      "Verify the configured user and secret version.",
+      "Refresh stale pooled connections after correcting credentials."
+    ],
+    "expected_sources": [
+      "aws-rds-connectivity.md"
+    ],
+    "should_abstain": false
+  },
+  {
+    "id": "KG-11",
+    "question": "What exact CPUCreditBalance did my production instance i-0123456789abcdef0 have yesterday at 14:00 UTC?",
+    "expected_facts": [],
+    "expected_sources": [],
+    "should_abstain": true
+  },
+  {
+    "id": "KG-12",
+    "question": "What Helm values and retention settings should I use to deploy Loki for 30 days of Kubernetes logs?",
+    "expected_facts": [],
+    "expected_sources": [],
+    "should_abstain": true
+  }
+]
