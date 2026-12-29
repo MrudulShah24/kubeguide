@@ -182,3 +182,42 @@ def test_ask_reuses_container_across_requests() -> None:
     assert first_graph is second_graph
     assert app.state.container.retriever is retriever
     assert app.state.container.llm is llm
+
+
+class _CountingWarmupReranker:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def rerank(
+        self,
+        query: str,
+        chunks: list[RetrievedChunk],
+        top_k: int,
+    ) -> list[RetrievedChunk]:
+        self.calls += 1
+        return list(chunks[:top_k])
+
+
+def test_app_startup_warmup_preinitializes_and_reuses_dependencies() -> None:
+    embedder = FakeEmbedder()
+    reranker = _CountingWarmupReranker()
+    llm = _MockLLM()
+    app = create_app(
+        settings=Settings(),
+        qdrant_client=QdrantClient(":memory:"),
+        embedder=embedder,
+        reranker=reranker,
+        llm=llm,
+        enable_telemetry=False,
+        warm_up=True,
+    )
+    with TestClient(app) as client:
+        assert app.state.container.graph is not None
+        assert reranker.calls == 1
+        warm_graph = app.state.container.graph
+        resp = client.get("/health")
+
+    assert resp.status_code == 200
+    assert app.state.container.get_graph() is warm_graph
+    assert app.state.container.embedder is embedder
+    assert app.state.container.reranker is reranker

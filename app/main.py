@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any
 
@@ -19,8 +20,11 @@ from app.schemas import (
     ExternalServiceError,
     HealthResponse,
     IngestResponse,
+    RetrievedChunk,
 )
 from app.telemetry import init_telemetry, set_span_attributes, traced_span
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -82,6 +86,30 @@ class AppContainer:
             )
         return self.graph
 
+    def warm_up(self) -> None:
+        """Pre-initialize heavy local models and graph once at startup."""
+        try:
+            embedder = self.get_embedder()
+            embedder.embed_dense(["warmup"])
+            embedder.embed_sparse(["warmup"])
+        except Exception as exc:
+            logger.warning("Startup embedder warm-up skipped: %s", type(exc).__name__)
+
+        try:
+            reranker = self.get_reranker()
+            reranker.rerank(
+                "warmup",
+                [RetrievedChunk(source="warmup", section="warmup", text="warmup", score=0.0)],
+                top_k=1,
+            )
+        except Exception as exc:
+            logger.warning("Startup reranker warm-up skipped: %s", type(exc).__name__)
+
+        try:
+            self.get_graph()
+        except Exception as exc:
+            logger.warning("Startup graph warm-up skipped: %s", type(exc).__name__)
+
 
 def create_app(
     settings: Settings | None = None,
@@ -91,6 +119,7 @@ def create_app(
     retriever: RetrieverProtocol | None = None,
     llm: AgentLLM | None = None,
     enable_telemetry: bool = True,
+    warm_up: bool = False,
 ) -> FastAPI:
     """Create and configure the KubeGuide FastAPI application."""
     resolved_settings = settings or get_settings()
@@ -108,6 +137,8 @@ def create_app(
         if enable_telemetry:
             init_telemetry(resolved_settings)
         fastapi_app.state.container = container
+        if warm_up:
+            container.warm_up()
         yield
 
     application = FastAPI(title="KubeGuide", version="0.1.0", lifespan=lifespan)
@@ -204,4 +235,4 @@ def create_app(
     return application
 
 
-app = create_app()
+app = create_app(warm_up=True)

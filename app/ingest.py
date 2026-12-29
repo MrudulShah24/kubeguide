@@ -292,11 +292,18 @@ def load_runbook_chunks(
 class FastEmbedder:
     """Thin adapter around fastembed dense + sparse BM25 models."""
 
-    def __init__(self, dense_model: str, sparse_model: str) -> None:
+    def __init__(
+        self,
+        dense_model: str,
+        sparse_model: str,
+        cache_dir: str | None = None,
+    ) -> None:
         from fastembed import SparseTextEmbedding, TextEmbedding
 
-        self._dense = TextEmbedding(model_name=dense_model)
-        self._sparse = SparseTextEmbedding(model_name=sparse_model)
+        resolved_cache = cache_dir or str(Path.home() / ".cache" / "fastembed")
+        Path(resolved_cache).mkdir(parents=True, exist_ok=True)
+        self._dense = TextEmbedding(model_name=dense_model, cache_dir=resolved_cache)
+        self._sparse = SparseTextEmbedding(model_name=sparse_model, cache_dir=resolved_cache)
 
     def embed_dense(self, texts: list[str]) -> list[list[float]]:
         return [vec.tolist() for vec in self._dense.embed(texts)]

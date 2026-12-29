@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import html
 import os
+import re
 from typing import Any
 
 import httpx
@@ -16,12 +18,10 @@ MODE_LABELS = {
 
 MODE_DESCRIPTIONS = {
     "hybrid_rerank": (
-        "Combines dense semantic embeddings and sparse BM25 keyword search via "
-        "Reciprocal Rank Fusion (RRF), then reranks top candidates with FlashRank."
+        "Combines semantic and BM25 search via RRF, then reranks with FlashRank."
     ),
     "dense_only": (
-        "Performs single-stage Qdrant cosine similarity search over dense embeddings "
-        "without sparse matching or cross-encoder reranking."
+        "Runs single-stage cosine similarity search over dense embeddings."
     ),
 }
 
@@ -40,6 +40,23 @@ def format_score_label(mode: str) -> str:
     if mode == "dense_only":
         return "Cosine Similarity"
     return "FlashRank Score"
+
+
+def format_response_time(latency_ms: int | float) -> str:
+    """Format millisecond latency in seconds rounded to two decimal places."""
+    seconds = max(0.0, float(latency_ms)) / 1000.0
+    return f"{seconds:.2f} s"
+
+
+_CODE_SPAN_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+
+
+def format_answer_markdown(answer: str) -> str:
+    """Escape unescaped dollar signs outside code blocks so shell variables render literally."""
+    parts = _CODE_SPAN_RE.split(answer)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = re.sub(r"(?<!\\)\$", r"\\$", parts[idx])
+    return "".join(parts)
 
 
 def _extract_error_detail(response: httpx.Response) -> str:
@@ -125,62 +142,128 @@ def _inject_styles() -> None:
             background: radial-gradient(circle at top right, #132238 0%, #0B1220 55%);
             color: #E2E8F0;
         }
+        .block-container {
+            padding-top: 2rem;
+            padding-bottom: 2.5rem;
+            max-width: 1080px;
+        }
         [data-testid="stSidebar"] {
             background-color: #0F172A;
             border-right: 1px solid #1E293B;
         }
+        [data-testid="stSidebar"] > div:first-child {
+            padding-top: 1.25rem;
+        }
+        [data-testid="stSidebar"] hr {
+            margin: 0.75rem 0;
+            border-color: #1E293B;
+        }
+        .kg-sidebar-title {
+            font-size: 1.25rem;
+            font-weight: 700;
+            color: #F8FAFC;
+            margin: 0;
+            letter-spacing: -0.01em;
+        }
+        .kg-sidebar-sub {
+            color: #38BDF8;
+            font-size: 0.8rem;
+            margin-top: 0.15rem;
+            margin-bottom: 0.65rem;
+        }
         .kg-hero {
-            padding: 1.25rem 1.5rem;
+            padding: 1.35rem 1.6rem;
             border-radius: 14px;
             background: linear-gradient(135deg, #111C33 0%, #0F2434 100%);
             border: 1px solid #1E3A5F;
-            margin-bottom: 1.25rem;
+            margin-bottom: 1.35rem;
         }
         .kg-title {
-            font-size: 2rem;
+            font-size: 2.05rem;
             font-weight: 700;
             letter-spacing: -0.02em;
             color: #F8FAFC;
             margin: 0;
+            line-height: 1.15;
         }
         .kg-subtitle {
             color: #38BDF8;
-            font-size: 0.95rem;
-            font-weight: 500;
-            margin-top: 0.2rem;
-            margin-bottom: 0.55rem;
+            font-size: 0.96rem;
+            font-weight: 600;
+            margin-top: 0.25rem;
+            margin-bottom: 0.6rem;
         }
         .kg-desc {
             color: #CBD5E1;
-            font-size: 0.95rem;
+            font-size: 0.98rem;
             margin: 0;
-            line-height: 1.5;
+            line-height: 1.55;
         }
-        .kg-card {
-            background-color: #111A2E;
-            border: 1px solid #1E293B;
-            border-radius: 12px;
-            padding: 1.15rem 1.25rem;
-            margin-bottom: 0.9rem;
+        [data-testid="stForm"] {
+            background-color: #0F172A;
+            border: 1px solid #1E3A5F;
+            border-radius: 14px;
+            padding: 1rem 1.15rem 0.9rem 1.15rem;
+            margin-bottom: 1rem;
+        }
+        [data-testid="stTextInput"] input {
+            background-color: #0B1220;
+            border: 1px solid #334155;
+            border-radius: 10px;
+            color: #F8FAFC;
+            font-size: 1rem;
+            padding: 0.6rem 0.85rem;
+        }
+        [data-testid="stTextInput"] input:focus {
+            border-color: #38BDF8;
+            box-shadow: 0 0 0 1px #38BDF8;
+        }
+        .stButton button, [data-testid="stFormSubmitButton"] button {
+            white-space: normal;
+            height: auto;
+            min-height: 2.6rem;
+            line-height: 1.3;
+            padding: 0.45rem 0.85rem;
+        }
+        .kg-meta-row {
+            margin-top: 0.35rem;
+            margin-bottom: 0.85rem;
         }
         .kg-meta-pill {
             display: inline-block;
-            padding: 0.25rem 0.65rem;
+            padding: 0.28rem 0.7rem;
             border-radius: 999px;
             background-color: #132A3E;
             border: 1px solid #1E4E68;
             color: #7DD3FC;
-            font-size: 0.8rem;
+            font-size: 0.82rem;
+            font-weight: 500;
             margin-right: 0.5rem;
             margin-bottom: 0.35rem;
+        }
+        .kg-answer-card {
+            background-color: #0F172A;
+            border: 1px solid #1E293B;
+            border-radius: 12px;
+            padding: 1.15rem 1.3rem;
+            line-height: 1.68;
+            color: #E2E8F0;
+            margin-bottom: 1rem;
         }
         .kg-abstain {
             background-color: #1E1B2E;
             border: 1px solid #F59E0B;
             border-radius: 12px;
-            padding: 1rem 1.2rem;
+            padding: 1rem 1.25rem;
             color: #FDE68A;
+            line-height: 1.6;
             margin-bottom: 1rem;
+        }
+        .kg-abstain-title {
+            font-size: 1rem;
+            font-weight: 700;
+            color: #FBBF24;
+            margin-bottom: 0.35rem;
         }
         .kg-citation {
             background-color: #0F172A;
@@ -189,13 +272,15 @@ def _inject_styles() -> None:
             border-radius: 10px;
             padding: 0.85rem 1rem;
             margin-bottom: 0.65rem;
+            line-height: 1.5;
         }
         .kg-badge {
             display: inline-block;
-            padding: 0.2rem 0.55rem;
+            padding: 0.22rem 0.6rem;
             border-radius: 6px;
             font-size: 0.78rem;
             font-weight: 600;
+            margin-bottom: 0.25rem;
         }
         .kg-badge-ok {
             background-color: #0F2E2B;
@@ -220,7 +305,7 @@ def _submit_question(question: str, mode: str) -> None:
         return
 
     st.session_state["last_error"] = None
-    with st.spinner("Searching runbooks and generating grounded answer..."):
+    with st.spinner("Searching runbooks and preparing your answer..."):
         data, error = ask_question(cleaned, mode=mode)
 
     if error is not None:
@@ -246,14 +331,20 @@ def render_app() -> None:
     st.session_state.setdefault("last_error", None)
     st.session_state.setdefault("ingest_status", None)
 
+    if st.session_state.pop("_clear_input", False):
+        st.session_state["question_input"] = ""
+
     with st.sidebar:
-        st.markdown("### KubeGuide")
-        st.caption("Self-Evaluating Enterprise Knowledge Agent")
+        st.markdown(
+            '<div class="kg-sidebar-title">KubeGuide</div>'
+            '<div class="kg-sidebar-sub">Enterprise Knowledge Agent</div>',
+            unsafe_allow_html=True,
+        )
 
         healthy, health_msg = check_backend_health()
         badge_cls = "kg-badge-ok" if healthy else "kg-badge-err"
         st.markdown(
-            f'<span class="kg-badge {badge_cls}">{health_msg}</span>',
+            f'<span class="kg-badge {badge_cls}">{html.escape(health_msg)}</span>',
             unsafe_allow_html=True,
         )
 
@@ -279,8 +370,6 @@ def render_app() -> None:
             else:
                 st.error(msg)
 
-        st.divider()
-        st.markdown("**Observability**")
         st.link_button(
             "Open Arize Phoenix Dashboard",
             PHOENIX_UI_URL,
@@ -293,9 +382,8 @@ def render_app() -> None:
             <div class="kg-title">KubeGuide</div>
             <div class="kg-subtitle">Self-Evaluating Enterprise Knowledge Agent</div>
             <p class="kg-desc">
-                Ask troubleshooting questions across curated Kubernetes and AWS incident runbooks.
-                Every turn is graded for grounding, cites only supporting runbook sections, and emits
-                live OpenTelemetry traces to Arize Phoenix.
+                Troubleshoot Kubernetes and AWS issues using verified runbooks,
+                intelligent retrieval and evidence-backed AI answers.
             </p>
         </div>
         """,
@@ -304,11 +392,11 @@ def render_app() -> None:
 
     with st.form("ask_form", clear_on_submit=False):
         question_val = st.text_input(
-            "Troubleshooting Question",
+            "Ask a Kubernetes or AWS troubleshooting question",
             key="question_input",
             placeholder="e.g., What does exit code 137 mean in Kubernetes?",
         )
-        col_submit, col_clear, _ = st.columns([2, 1.5, 6.5])
+        col_submit, col_clear, _ = st.columns([3.2, 1.8, 5.0])
         with col_submit:
             submitted = st.form_submit_button("Ask KubeGuide", type="primary", use_container_width=True)
         with col_clear:
@@ -318,6 +406,7 @@ def render_app() -> None:
         st.session_state["last_response"] = None
         st.session_state["last_error"] = None
         st.session_state["last_question"] = ""
+        st.session_state["_clear_input"] = True
         st.rerun()
 
     if submitted:
@@ -325,7 +414,7 @@ def render_app() -> None:
 
     if st.session_state["last_response"] is None and st.session_state["last_error"] is None:
         st.markdown("#### Example Questions")
-        cols = st.columns(2)
+        cols = st.columns(2, gap="medium")
         for idx, example in enumerate(EXAMPLE_QUESTIONS):
             with cols[idx % 2]:
                 if st.button(example, key=f"example_{idx}", use_container_width=True):
@@ -343,24 +432,34 @@ def render_app() -> None:
             used_mode,
         )
         rewritten = response.get("rewritten_query")
-        latency_ms = response.get("latency_ms", 0)
+        response_time_text = format_response_time(response.get("latency_ms", 0))
 
         meta_html = (
-            f'<span class="kg-meta-pill">Mode: {mode_display}</span>'
-            f'<span class="kg-meta-pill">Latency: {latency_ms} ms</span>'
+            '<div class="kg-meta-row">'
+            f'<span class="kg-meta-pill">Mode: {html.escape(mode_display)}</span>'
+            f'<span class="kg-meta-pill">Response time: {html.escape(response_time_text)}</span>'
         )
         if rewritten:
-            meta_html += f'<span class="kg-meta-pill">Rewritten Query: {rewritten}</span>'
+            meta_html += (
+                f'<span class="kg-meta-pill">Rewritten Query: {html.escape(str(rewritten))}</span>'
+            )
+        meta_html += "</div>"
         st.markdown(meta_html, unsafe_allow_html=True)
 
         if response.get("abstained"):
             st.markdown(
-                f'<div class="kg-abstain"><strong>Abstained:</strong> {response["answer"]}</div>',
+                (
+                    '<div class="kg-abstain">'
+                    '<div class="kg-abstain-title">Insufficient Evidence</div>'
+                    f'{html.escape(str(response["answer"]))}'
+                    "</div>"
+                ),
                 unsafe_allow_html=True,
             )
         else:
+            st.markdown("#### Answer")
             with st.container(border=True):
-                st.markdown(response["answer"])
+                st.markdown(format_answer_markdown(str(response["answer"])))
 
         citations = response.get("citations") or []
         if citations:
@@ -370,9 +469,10 @@ def render_app() -> None:
                     st.markdown(
                         (
                             '<div class="kg-citation">'
-                            f'<strong>{citation["source"]}</strong> — {citation["section"]}<br/>'
+                            f'<strong>{html.escape(str(citation["source"]))}</strong> — '
+                            f'{html.escape(str(citation["section"]))}<br/>'
                             f'<span style="color:#94A3B8;font-size:0.85rem;">'
-                            f'{score_label}: {float(citation["score"]):.4f}'
+                            f'{html.escape(score_label)}: {float(citation["score"]):.4f}'
                             "</span></div>"
                         ),
                         unsafe_allow_html=True,
