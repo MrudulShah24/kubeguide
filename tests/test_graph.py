@@ -332,3 +332,180 @@ def test_gemini_llm_503_exhaustion_preserves_external_error_and_rewrite_limit() 
 
     assert delays == [0.25, 0.5]
     assert retriever.calls == []
+
+
+def test_generate_answer_prompt_enforces_completeness_and_grounding() -> None:
+    captured_configs: list[object] = []
+
+    class _Models:
+        def generate_content(self, **kwargs: object) -> object:
+            captured_configs.append(kwargs["config"])
+            return _FakeResponse(
+                parsed=GroundedAnswer(
+                    answer="Check container state and compare metrics.",
+                    evidence_ids=["E1"],
+                )
+            )
+
+    class _Client:
+        models = _Models()
+
+    llm = GeminiLLM(settings=Settings(gemini_api_key="test-key"))
+    llm._client = _Client()  # noqa: SLF001
+
+    docs = [
+        _chunk("oomkilled.md", "Exit Code 137", "Exit 137 reflects SIGKILL.", 0.95),
+        _chunk("pod-pending.md", "Official reference", "Unrelated.", 0.05),
+    ]
+    res = llm.generate_answer("Why did it exit 137 and what should I check?", docs)
+
+    assert res.evidence_ids == ["E1"]
+    sys_instruction = getattr(captured_configs[0], "system_instruction", "").lower()
+    assert "every part" in sys_instruction
+    assert "confirmed facts" in sys_instruction
+    assert "possible causes" in sys_instruction
+    assert "diagnostic" in sys_instruction
+    assert "evidence_ids" in sys_instruction
+
+
+class _FakeHeadersError(Exception):
+    def __init__(
+        self,
+        code: int,
+        message: str = "error",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.response = type("_Resp", (), {"headers": headers or {}})()
+
+
+def test_eval_retry_policy_recovers_after_three_consecutive_503s() -> None:
+    from evals.run_eval import create_eval_llm
+
+    delays: list[float] = []
+    llm = create_eval_llm(
+        settings=Settings(gemini_api_key="test-key"),
+        sleep_fn=delays.append,
+        jitter_fn=lambda d: d,
+    )
+    calls = _inject_fake_gemini_client(
+        llm,
+        [
+            _FakeAPIError(503, "unavailable"),
+            _FakeAPIError(503, "unavailable"),
+            _FakeAPIError(503, "unavailable"),
+            _FakeResponse(parsed=RouteDecision(route="retrieve")),
+        ],
+    )
+
+    decision = llm.route_query("Why is pod pending?")
+
+    assert decision.route == "retrieve"
+    assert len(calls) == 4
+    assert delays == [5.0, 10.0, 20.0]
+
+
+def test_eval_retry_policy_handles_429_respects_retry_after_and_skips_daily_quota() -> None:
+    from evals.run_eval import create_eval_llm
+
+    delays: list[float] = []
+    llm = create_eval_llm(
+        settings=Settings(gemini_api_key="test-key"),
+        sleep_fn=delays.append,
+        jitter_fn=lambda d: d,
+    )
+    calls = _inject_fake_gemini_client(
+        llm,
+        [
+            _FakeHeadersError(429, "Too Many Requests", headers={"Retry-After": "12"}),
+            _FakeResponse(parsed=RouteDecision(route="retrieve")),
+        ],
+    )
+    decision = llm.route_query("Exit code 137?")
+    assert decision.route == "retrieve"
+    assert len(calls) == 2
+    assert delays == [12.0]
+
+    # Daily quota exhaustion must fail fast without retrying
+    daily_delays: list[float] = []
+    daily_llm = create_eval_llm(
+        settings=Settings(gemini_api_key="test-key"),
+        sleep_fn=daily_delays.append,
+        jitter_fn=lambda d: d,
+    )
+    daily_calls = _inject_fake_gemini_client(
+        daily_llm,
+        [_FakeAPIError(429, "Quota exceeded for quota metric 'GenerateRequestsPerDay'")],
+    )
+    with pytest.raises(ExternalServiceError):
+        daily_llm.route_query("Exit code 137?")
+    assert len(daily_calls) == 1
+    assert daily_delays == []
+
+
+def test_eval_retry_policy_handles_mixed_429_and_503_and_bounded_max_exhaustion() -> None:
+    from evals.run_eval import create_eval_llm
+
+    delays: list[float] = []
+    llm = create_eval_llm(
+        settings=Settings(gemini_api_key="test-key"),
+        sleep_fn=delays.append,
+        jitter_fn=lambda d: d,
+    )
+    calls = _inject_fake_gemini_client(
+        llm,
+        [
+            _FakeAPIError(429, "RPM limit exceeded"),
+            _FakeAPIError(503, "Service Unavailable"),
+            _FakeAPIError(502, "Bad Gateway"),
+            _FakeAPIError(429, "RPM limit exceeded"),
+            _FakeResponse(parsed=RouteDecision(route="retrieve")),
+        ],
+    )
+    decision = llm.route_query("S3 AccessDenied")
+    assert decision.route == "retrieve"
+    assert len(calls) == 5
+    assert delays == [5.0, 10.0, 20.0, 40.0]
+
+    # Exhaustion at 6 total attempts
+    exhaust_delays: list[float] = []
+    exhaust_llm = create_eval_llm(
+        settings=Settings(gemini_api_key="test-key"),
+        sleep_fn=exhaust_delays.append,
+        jitter_fn=lambda d: d,
+    )
+    exhaust_calls = _inject_fake_gemini_client(
+        exhaust_llm,
+        [_FakeAPIError(503, "Service Unavailable") for _ in range(8)],
+    )
+    with pytest.raises(ExternalServiceError) as exc_info:
+        exhaust_llm.route_query("S3 AccessDenied")
+    assert len(exhaust_calls) == 6
+    assert exhaust_delays == [5.0, 10.0, 20.0, 40.0, 60.0]
+    assert exc_info.value.attempts == 6
+    assert exc_info.value.status_code == 503
+
+
+def test_eval_retry_policy_does_not_retry_auth_and_disables_sdk_retries() -> None:
+    from evals.run_eval import create_eval_llm
+
+    for code in (400, 401, 403, 404):
+        delays: list[float] = []
+        llm = create_eval_llm(
+            settings=Settings(gemini_api_key="test-key"),
+            sleep_fn=delays.append,
+            jitter_fn=lambda d: d,
+        )
+        calls = _inject_fake_gemini_client(llm, [_FakeAPIError(code, "auth/client error")])
+        with pytest.raises(ExternalServiceError) as exc_info:
+            llm.route_query("test")
+        assert len(calls) == 1
+        assert delays == []
+        assert exc_info.value.status_code == code
+
+    # Verify SDK-level retries are configured to attempts=1 (no nested retry multiplication)
+    real_cfg_llm = create_eval_llm(settings=Settings(gemini_api_key="dummy-non-empty-key"))
+    client = real_cfg_llm._get_client()  # noqa: SLF001
+    retry_opts = client._api_client._http_options.retry_options  # noqa: SLF001
+    assert retry_opts.attempts == 1

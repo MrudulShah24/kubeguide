@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import logging
+import random
+import re
 import time
 from typing import Any, Callable, Literal, Protocol, TypeVar
 
@@ -68,12 +72,99 @@ def _format_evidence_context(docs: list[RetrievedChunk]) -> str:
     )
 
 
-def _is_retryable_gemini_error(exc: Exception) -> bool:
-    """Return True only for transient HTTP 503 service-unavailable errors."""
-    status_code = getattr(exc, "code", None)
-    if status_code is None:
-        status_code = getattr(exc, "status_code", None)
-    return status_code == 503
+logger = logging.getLogger(__name__)
+
+_DAILY_QUOTA_MARKERS = (
+    "requestsperday",
+    "generaterequestsperday",
+    "perday",
+    "daily limit",
+    '"quota_limit_value": "0"',
+)
+_RETRY_DELAY_RE = re.compile(r"retry(?:\s+in|\s*delay['\":\s]+)(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Bounded retry configuration for Gemini API calls."""
+
+    max_attempts: int = 3
+    retryable_status_codes: tuple[int, ...] = (503,)
+    base_delay_s: float = 0.5
+    max_delay_s: float = 5.0
+    retry_connection_errors: bool = False
+    use_jitter: bool = False
+
+
+def _default_jitter(delay_s: float) -> float:
+    return delay_s * random.uniform(0.8, 1.2)
+
+
+def _extract_status_code(exc: Exception) -> int | None:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    response = getattr(exc, "response", None)
+    resp_code = getattr(response, "status_code", None)
+    return resp_code if isinstance(resp_code, int) else None
+
+
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    text = f"{exc} {getattr(exc, 'details', '')}".lower()
+    return any(marker in text for marker in _DAILY_QUOTA_MARKERS)
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers and hasattr(headers, "get"):
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                val = float(str(raw).strip())
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+
+    text = f"{exc} {getattr(exc, 'details', '')}"
+    match = _RETRY_DELAY_RE.search(text)
+    if match:
+        try:
+            val = float(match.group(1))
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def _is_transient_connection_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "connect" in name or "transport" in name
+
+
+def _categorize_gemini_error(
+    status_code: int | None,
+    exc: Exception,
+    daily_quota_exhausted: bool,
+) -> str:
+    if daily_quota_exhausted:
+        return "daily_quota_exhausted"
+    if status_code == 429:
+        return "rate_limit"
+    if status_code in (401, 403):
+        return "auth_error"
+    if status_code is not None and 400 <= status_code < 500:
+        return "client_error"
+    if status_code in (500, 502, 503, 504) or _is_transient_connection_error(exc):
+        return "transient_provider"
+    return "provider_error"
 
 
 class GeminiLLM:
@@ -82,14 +173,30 @@ class GeminiLLM:
     def __init__(
         self,
         settings: Settings,
-        max_retries: int = 2,
-        base_delay_s: float = 0.5,
+        max_retries: int | None = None,
+        base_delay_s: float | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        retry_policy: RetryPolicy | None = None,
+        jitter_fn: Callable[[float], float] | None = None,
     ) -> None:
         self._settings = settings
-        self._max_retries = max(0, max_retries)
-        self._base_delay_s = max(0.0, base_delay_s)
+        if retry_policy is not None:
+            self._retry_policy = retry_policy
+        else:
+            resolved_attempts = (
+                max(1, max_retries + 1) if max_retries is not None else 3
+            )
+            resolved_base = max(0.0, base_delay_s) if base_delay_s is not None else 0.5
+            self._retry_policy = RetryPolicy(
+                max_attempts=resolved_attempts,
+                retryable_status_codes=(503,),
+                base_delay_s=resolved_base,
+                max_delay_s=max(resolved_base * 8, 5.0),
+                retry_connection_errors=False,
+                use_jitter=False,
+            )
         self._sleep_fn = sleep_fn
+        self._jitter_fn = jitter_fn or _default_jitter
         self._client: Any | None = None
 
     def _get_client(self) -> Any:
@@ -98,12 +205,16 @@ class GeminiLLM:
 
         api_key = self._settings.gemini_api_key.strip()
         if not api_key or api_key == "your-gemini-api-key-here":
-            raise ExternalServiceError("GEMINI_API_KEY is not configured")
+            raise ExternalServiceError(
+                "GEMINI_API_KEY is not configured",
+                operation="gemini.init",
+                error_category="auth_error",
+            )
 
         from google import genai
         from google.genai import types
 
-        # Disable SDK-level retries so our bounded 503 backoff never stacks nested retries.
+        # Disable SDK-level retries so application retry policies never stack nested attempts.
         self._client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
@@ -112,20 +223,62 @@ class GeminiLLM:
         )
         return self._client
 
+    def _is_retryable(self, exc: Exception, status_code: int | None) -> bool:
+        if status_code == 429 and _is_daily_quota_exhausted(exc):
+            return False
+        if status_code is not None and status_code in self._retry_policy.retryable_status_codes:
+            return True
+        if self._retry_policy.retry_connection_errors and _is_transient_connection_error(exc):
+            return True
+        return False
+
+    def _compute_delay(self, attempt_idx: int, exc: Exception) -> float:
+        exp_delay = min(
+            self._retry_policy.max_delay_s,
+            self._retry_policy.base_delay_s * (2**attempt_idx),
+        )
+        delay = self._jitter_fn(exp_delay) if self._retry_policy.use_jitter else exp_delay
+        delay = min(self._retry_policy.max_delay_s, max(0.0, delay))
+
+        retry_after = _extract_retry_after_seconds(exc)
+        if retry_after is not None:
+            delay = min(self._retry_policy.max_delay_s, max(delay, retry_after))
+        return delay
+
     def _call_with_retry(self, fn: Callable[[], Any], operation: str) -> Any:
-        for attempt in range(self._max_retries + 1):
+        max_attempts = max(1, self._retry_policy.max_attempts)
+        for attempt_idx in range(max_attempts):
             try:
                 return fn()
             except ExternalServiceError:
                 raise
             except Exception as exc:
-                if _is_retryable_gemini_error(exc) and attempt < self._max_retries:
-                    delay = self._base_delay_s * (2**attempt)
+                status_code = _extract_status_code(exc)
+                daily_exhausted = status_code == 429 and _is_daily_quota_exhausted(exc)
+                attempts_used = attempt_idx + 1
+                if self._is_retryable(exc, status_code) and attempts_used < max_attempts:
+                    delay = self._compute_delay(attempt_idx, exc)
+                    tag = "[RATE_LIMIT]" if status_code == 429 else "[PROVIDER_FAILURE]"
+                    logger.warning(
+                        "%s %s transient error (status=%s, attempt=%d/%d); retrying in %.2fs",
+                        tag,
+                        operation,
+                        status_code,
+                        attempts_used,
+                        max_attempts,
+                        delay,
+                    )
                     if delay > 0:
                         self._sleep_fn(delay)
                     continue
+
+                category = _categorize_gemini_error(status_code, exc, daily_exhausted)
                 raise ExternalServiceError(
-                    f"{operation} failed: {type(exc).__name__}"
+                    f"{operation} failed: {type(exc).__name__}",
+                    operation=operation,
+                    status_code=status_code,
+                    attempts=attempts_used,
+                    error_category=category,
                 ) from exc
 
     def _generate_structured(
@@ -247,11 +400,18 @@ class GeminiLLM:
     def generate_answer(self, question: str, docs: list[RetrievedChunk]) -> GroundedAnswer:
         context = _format_evidence_context(docs)
         system = (
-            "You are KubeGuide, a Kubernetes and AWS troubleshooting assistant. "
-            "Answer the question strictly using the provided runbook excerpts labeled [E1], [E2], etc. "
-            "Do not invent commands, thresholds, or facts not present in the context. "
-            "In evidence_ids, return ONLY the exact excerpt IDs (such as 'E1', 'E2') that "
-            "directly support your answer. Exclude irrelevant or unused excerpts."
+            "You are KubeGuide, an enterprise Kubernetes and AWS troubleshooting assistant. "
+            "Answer strictly using the provided runbook excerpts labeled [E1], [E2], etc. "
+            "Requirements:\n"
+            "1. Explicitly address every part and sub-question of the user's question.\n"
+            "2. Preserve exact technical terminology, CLI commands/flags, IAM actions, "
+            "Kubernetes resource fields, and metric names from the excerpts.\n"
+            "3. Include relevant diagnostic or verification steps supported by the excerpts.\n"
+            "4. Clearly distinguish confirmed facts from possible causes or caveats.\n"
+            "5. Avoid unsupported assumptions and never invent facts, thresholds, or commands.\n"
+            "6. Keep the answer concise, structured, and easy to read.\n"
+            "7. In evidence_ids, return ONLY the exact excerpt IDs (such as 'E1', 'E2') that "
+            "directly support statements in your answer; exclude irrelevant or unused excerpts."
         )
         return self._generate_structured(
             prompt=f"Question: {question}\n\nRunbook context:\n{context}",

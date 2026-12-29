@@ -7,7 +7,7 @@ from pathlib import Path
 import statistics
 import sys
 import time
-from typing import Any
+from typing import Any, Callable, Literal
 
 from deepeval.metrics import AnswerRelevancyMetric, FaithfulnessMetric
 from deepeval.models import DeepEvalBaseLLM
@@ -15,10 +15,10 @@ from deepeval.test_case import LLMTestCase
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
-from app.graph import GeminiLLM, build_graph, run_agent
+from app.graph import GeminiLLM, RetryPolicy, build_graph, run_agent
 from app.ingest import FastEmbedder
 from app.retrieval import FlashRankReranker, Retriever
-from app.schemas import Citation, ExternalServiceError, RetrievalMode
+from app.schemas import AgentState, Citation, ExternalServiceError, RetrievalMode
 
 FAITHFULNESS_THRESHOLD = 0.85
 RELEVANCY_THRESHOLD = 0.80
@@ -27,6 +27,15 @@ EXPECTED_TOTAL_CASES = 12
 EXPECTED_ANSWERABLE_CASES = 10
 EXPECTED_UNANSWERABLE_CASES = 2
 WARMUP_QUERY = "kubernetes pod exit code 137"
+
+EVAL_RETRY_POLICY = RetryPolicy(
+    max_attempts=6,
+    retryable_status_codes=(429, 500, 502, 503, 504),
+    base_delay_s=5.0,
+    max_delay_s=60.0,
+    retry_connection_errors=True,
+    use_jitter=True,
+)
 
 
 class DatasetValidationError(ValueError):
@@ -41,6 +50,17 @@ class GoldenEvalCase(BaseModel):
     expected_facts: list[str]
     expected_sources: list[str]
     should_abstain: bool
+
+
+class CaseDiagnostics(BaseModel):
+    """Sanitized operational failure & recovery diagnostics for a single case."""
+
+    case_id: str
+    failed_operation: str | None = None
+    http_status_code: int | None = None
+    attempts: int = 1
+    recovery_status: Literal["not_needed", "recovered", "failed"] = "not_needed"
+    final_error_reason: str | None = None
 
 
 class EvalCaseResult(BaseModel):
@@ -64,6 +84,7 @@ class EvalCaseResult(BaseModel):
     answer_latency_ms: int
     judge_latency_ms: int = 0
     eval_errors: list[str] = Field(default_factory=list)
+    diagnostics: CaseDiagnostics | None = None
 
 
 class GateResult(BaseModel):
@@ -106,34 +127,24 @@ class EvalReportSummary(BaseModel):
     median_answer_latency_ms: float
     p95_answer_latency_ms: float
     total_evaluation_failures: int
+    recovery_attempted_cases: int = 0
+    recovered_cases: int = 0
     gate: GateResult
     cases: list[EvalCaseResult] = Field(default_factory=list)
 
 
-class _RateLimitedEvalLLM(GeminiLLM):
-    """Eval-scoped GeminiLLM wrapper adding bounded backoff on HTTP 429 RPM limits."""
-
-    def __init__(
-        self,
-        settings: Settings,
-        max_rate_limit_retries: int = 4,
-        rate_limit_base_delay_s: float = 15.0,
-    ) -> None:
-        super().__init__(settings=settings, max_retries=2, base_delay_s=1.0)
-        self._max_rl_retries = max_rate_limit_retries
-        self._rl_base_delay_s = rate_limit_base_delay_s
-
-    def _call_with_retry(self, fn: Any, operation: str) -> Any:
-        for attempt in range(self._max_rl_retries + 1):
-            try:
-                return super()._call_with_retry(fn, operation)
-            except ExternalServiceError as exc:
-                cause = exc.__cause__
-                code = getattr(cause, "code", None) or getattr(cause, "status_code", None)
-                if code == 429 and attempt < self._max_rl_retries:
-                    time.sleep(self._rl_base_delay_s * (attempt + 1))
-                    continue
-                raise
+def create_eval_llm(
+    settings: Settings,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    jitter_fn: Callable[[float], float] | None = None,
+) -> GeminiLLM:
+    """Create a GeminiLLM using the unified bounded evaluation retry policy."""
+    return GeminiLLM(
+        settings=settings,
+        retry_policy=EVAL_RETRY_POLICY,
+        sleep_fn=sleep_fn,
+        jitter_fn=jitter_fn,
+    )
 
 
 class GeminiDeepEvalJudge(DeepEvalBaseLLM):
@@ -348,6 +359,17 @@ def aggregate_results(
         )
     )
 
+    recovery_attempted = sum(
+        1
+        for c in cases
+        if c.diagnostics is not None and c.diagnostics.recovery_status in ("recovered", "failed")
+    )
+    recovered_count = sum(
+        1
+        for c in cases
+        if c.diagnostics is not None and c.diagnostics.recovery_status == "recovered"
+    )
+
     summary = EvalReportSummary(
         mode=mode,
         model_name=model_name,
@@ -368,6 +390,8 @@ def aggregate_results(
         median_answer_latency_ms=median_latency,
         p95_answer_latency_ms=p95_latency,
         total_evaluation_failures=eval_failures,
+        recovery_attempted_cases=recovery_attempted,
+        recovered_cases=recovered_count,
         gate=GateResult(passed=False),
         cases=cases,
     )
@@ -380,21 +404,130 @@ def warm_up_retriever(retriever: Retriever, mode: RetrievalMode) -> None:
     _ = retriever.retrieve(WARMUP_QUERY, mode=mode)
 
 
-def evaluate_case(
+def _extract_error_meta(exc: Exception, default_op: str) -> tuple[str, int | None, int, bool]:
+    """Return sanitized (operation, status_code, attempts, is_transient)."""
+    if isinstance(exc, ExternalServiceError):
+        op = exc.operation or default_op
+        code = exc.status_code
+        attempts = exc.attempts
+        is_transient = exc.error_category in ("transient_provider", "rate_limit") or (
+            code in EVAL_RETRY_POLICY.retryable_status_codes
+            and exc.error_category != "daily_quota_exhausted"
+        )
+        return op, code, attempts, is_transient
+
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    is_transient = isinstance(exc, (ConnectionError, TimeoutError)) or (
+        isinstance(code, int) and code in EVAL_RETRY_POLICY.retryable_status_codes
+    )
+    return default_op, code if isinstance(code, int) else None, 1, is_transient
+
+
+def _measure_metrics(
+    case: GoldenEvalCase,
+    answer: str,
+    retrieval_context: list[str],
+    faithfulness_metric: FaithfulnessMetric,
+    relevancy_metric: AnswerRelevancyMetric,
+    existing_faithfulness: tuple[float | None, str | None] = (None, None),
+    existing_relevancy: tuple[float | None, str | None] = (None, None),
+) -> tuple[
+    float | None,
+    str | None,
+    float | None,
+    str | None,
+    int,
+    list[str],
+    str | None,
+    int | None,
+    int,
+    bool,
+]:
+    """Measure missing DeepEval metrics using existing answer & retrieved context."""
+    test_case = LLMTestCase(
+        input=case.question,
+        actual_output=answer,
+        retrieval_context=retrieval_context,
+    )
+    f_score, f_reason = existing_faithfulness
+    r_score, r_reason = existing_relevancy
+    errors: list[str] = []
+    failed_op: str | None = None
+    failed_code: int | None = None
+    max_attempts = 1
+    transient_only = True
+
+    j0 = time.perf_counter()
+    if f_score is None:
+        try:
+            faithfulness_metric.measure(test_case)
+            if faithfulness_metric.score is None:
+                errors.append("[JUDGE_FAILURE] FaithfulnessMetric returned None score.")
+                failed_op = failed_op or "judge.faithfulness"
+                transient_only = False
+            else:
+                f_score = float(faithfulness_metric.score)
+                f_reason = faithfulness_metric.reason
+        except Exception as exc:
+            op, code, attempts, is_tr = _extract_error_meta(exc, "judge.faithfulness")
+            failed_op = failed_op or op
+            failed_code = failed_code or code
+            max_attempts = max(max_attempts, attempts)
+            transient_only = transient_only and is_tr
+            tag = "[RATE_LIMIT]" if code == 429 else "[JUDGE_FAILURE]"
+            errors.append(f"{tag} FaithfulnessMetric failed: {type(exc).__name__}: {exc}")
+
+    if r_score is None:
+        try:
+            relevancy_metric.measure(test_case)
+            if relevancy_metric.score is None:
+                errors.append("[JUDGE_FAILURE] AnswerRelevancyMetric returned None score.")
+                failed_op = failed_op or "judge.answer_relevancy"
+                transient_only = False
+            else:
+                r_score = float(relevancy_metric.score)
+                r_reason = relevancy_metric.reason
+        except Exception as exc:
+            op, code, attempts, is_tr = _extract_error_meta(exc, "judge.answer_relevancy")
+            failed_op = failed_op or op
+            failed_code = failed_code or code
+            max_attempts = max(max_attempts, attempts)
+            transient_only = transient_only and is_tr
+            tag = "[RATE_LIMIT]" if code == 429 else "[JUDGE_FAILURE]"
+            errors.append(f"{tag} AnswerRelevancyMetric failed: {type(exc).__name__}: {exc}")
+
+    judge_latency_ms = int((time.perf_counter() - j0) * 1000)
+    return (
+        f_score,
+        f_reason,
+        r_score,
+        r_reason,
+        judge_latency_ms,
+        errors,
+        failed_op,
+        failed_code,
+        max_attempts,
+        transient_only,
+    )
+
+
+def _evaluate_case_internal(
     case: GoldenEvalCase,
     graph: Any,
     mode: RetrievalMode,
     faithfulness_metric: FaithfulnessMetric,
     relevancy_metric: AnswerRelevancyMetric,
-) -> EvalCaseResult:
-    """Run one golden case through the real agent and score it with DeepEval."""
-    errors: list[str] = []
+) -> tuple[EvalCaseResult, AgentState | None, bool]:
+    """Run one case and return (result, agent_state_if_ok, eligible_for_recovery)."""
     t0 = time.perf_counter()
     try:
         state = run_agent(graph, case.question, mode=mode)
     except Exception as exc:
         answer_latency_ms = int((time.perf_counter() - t0) * 1000)
-        return EvalCaseResult(
+        op, code, attempts, is_transient = _extract_error_meta(exc, "agent.run")
+        tag = "[RATE_LIMIT]" if code == 429 else "[PROVIDER_FAILURE]"
+        reason = f"{tag} Agent execution failed: {type(exc).__name__}: {exc}"
+        result = EvalCaseResult(
             id=case.id,
             question=case.question,
             mode=mode,
@@ -407,33 +540,103 @@ def evaluate_case(
             actual_abstention=False,
             rewritten_query=None,
             answer_latency_ms=answer_latency_ms,
-            eval_errors=[f"Agent execution failed: {type(exc).__name__}: {exc}"],
+            eval_errors=[reason],
+            diagnostics=CaseDiagnostics(
+                case_id=case.id,
+                failed_operation=op,
+                http_status_code=code,
+                attempts=attempts,
+                recovery_status="not_needed",
+                final_error_reason=reason,
+            ),
         )
+        return result, None, is_transient
 
     answer_latency_ms = int((time.perf_counter() - t0) * 1000)
     retrieved_sources = [doc.source for doc in state.retrieved_docs]
     retrieval_context = [doc.text for doc in state.retrieved_docs]
 
     if case.should_abstain:
-        return EvalCaseResult(
-            id=case.id,
-            question=case.question,
-            mode=mode,
-            answer=state.answer,
-            expected_facts=case.expected_facts,
-            expected_sources=case.expected_sources,
-            retrieved_sources=retrieved_sources,
-            citations=state.citations,
-            expected_abstention=True,
-            actual_abstention=state.abstained,
-            rewritten_query=state.rewritten_query,
-            answer_latency_ms=answer_latency_ms,
-            judge_latency_ms=0,
-            eval_errors=errors,
+        return (
+            EvalCaseResult(
+                id=case.id,
+                question=case.question,
+                mode=mode,
+                answer=state.answer,
+                expected_facts=case.expected_facts,
+                expected_sources=case.expected_sources,
+                retrieved_sources=retrieved_sources,
+                citations=state.citations,
+                expected_abstention=True,
+                actual_abstention=state.abstained,
+                rewritten_query=state.rewritten_query,
+                answer_latency_ms=answer_latency_ms,
+                judge_latency_ms=0,
+                eval_errors=[],
+                diagnostics=CaseDiagnostics(case_id=case.id, attempts=1, recovery_status="not_needed"),
+            ),
+            state,
+            False,
         )
 
     if state.abstained:
-        return EvalCaseResult(
+        return (
+            EvalCaseResult(
+                id=case.id,
+                question=case.question,
+                mode=mode,
+                answer=state.answer,
+                expected_facts=case.expected_facts,
+                expected_sources=case.expected_sources,
+                retrieved_sources=retrieved_sources,
+                citations=state.citations,
+                faithfulness_score=0.0,
+                answer_relevancy_score=0.0,
+                faithfulness_reason="Unexpected abstention on answerable case (scored 0.0).",
+                answer_relevancy_reason="Unexpected abstention on answerable case (scored 0.0).",
+                expected_abstention=False,
+                actual_abstention=True,
+                rewritten_query=state.rewritten_query,
+                answer_latency_ms=answer_latency_ms,
+                judge_latency_ms=0,
+                eval_errors=[],
+                diagnostics=CaseDiagnostics(case_id=case.id, attempts=1, recovery_status="not_needed"),
+            ),
+            state,
+            False,
+        )
+
+    (
+        f_score,
+        f_reason,
+        r_score,
+        r_reason,
+        judge_latency_ms,
+        errors,
+        failed_op,
+        failed_code,
+        attempts,
+        transient_only,
+    ) = _measure_metrics(
+        case=case,
+        answer=state.answer,
+        retrieval_context=retrieval_context,
+        faithfulness_metric=faithfulness_metric,
+        relevancy_metric=relevancy_metric,
+    )
+
+    eligible = bool(errors) and transient_only
+    diag = CaseDiagnostics(
+        case_id=case.id,
+        failed_operation=failed_op,
+        http_status_code=failed_code,
+        attempts=attempts,
+        recovery_status="not_needed",
+        final_error_reason="; ".join(errors) if errors else None,
+    )
+
+    return (
+        EvalCaseResult(
             id=case.id,
             question=case.question,
             mode=mode,
@@ -442,71 +645,170 @@ def evaluate_case(
             expected_sources=case.expected_sources,
             retrieved_sources=retrieved_sources,
             citations=state.citations,
-            faithfulness_score=0.0,
-            answer_relevancy_score=0.0,
-            faithfulness_reason="Unexpected abstention on answerable case (scored 0.0).",
-            answer_relevancy_reason="Unexpected abstention on answerable case (scored 0.0).",
+            faithfulness_score=f_score,
+            answer_relevancy_score=r_score,
+            faithfulness_reason=f_reason,
+            answer_relevancy_reason=r_reason,
             expected_abstention=False,
-            actual_abstention=True,
+            actual_abstention=state.abstained,
             rewritten_query=state.rewritten_query,
             answer_latency_ms=answer_latency_ms,
-            judge_latency_ms=0,
+            judge_latency_ms=judge_latency_ms,
             eval_errors=errors,
-        )
-
-    test_case = LLMTestCase(
-        input=case.question,
-        actual_output=state.answer,
-        retrieval_context=retrieval_context,
+            diagnostics=diag,
+        ),
+        state,
+        eligible,
     )
 
-    f_score: float | None = None
-    f_reason: str | None = None
-    r_score: float | None = None
-    r_reason: str | None = None
 
-    j0 = time.perf_counter()
-    try:
-        faithfulness_metric.measure(test_case)
-        if faithfulness_metric.score is None:
-            errors.append("FaithfulnessMetric returned None score.")
-        else:
-            f_score = float(faithfulness_metric.score)
-            f_reason = faithfulness_metric.reason
-    except Exception as exc:
-        errors.append(f"FaithfulnessMetric failed: {type(exc).__name__}: {exc}")
-
-    try:
-        relevancy_metric.measure(test_case)
-        if relevancy_metric.score is None:
-            errors.append("AnswerRelevancyMetric returned None score.")
-        else:
-            r_score = float(relevancy_metric.score)
-            r_reason = relevancy_metric.reason
-    except Exception as exc:
-        errors.append(f"AnswerRelevancyMetric failed: {type(exc).__name__}: {exc}")
-    judge_latency_ms = int((time.perf_counter() - j0) * 1000)
-
-    return EvalCaseResult(
-        id=case.id,
-        question=case.question,
+def evaluate_case(
+    case: GoldenEvalCase,
+    graph: Any,
+    mode: RetrievalMode,
+    faithfulness_metric: FaithfulnessMetric,
+    relevancy_metric: AnswerRelevancyMetric,
+) -> EvalCaseResult:
+    """Run one golden case through the real agent and score it with DeepEval."""
+    result, _, _ = _evaluate_case_internal(
+        case=case,
+        graph=graph,
         mode=mode,
-        answer=state.answer,
-        expected_facts=case.expected_facts,
-        expected_sources=case.expected_sources,
-        retrieved_sources=retrieved_sources,
-        citations=state.citations,
-        faithfulness_score=f_score,
-        answer_relevancy_score=r_score,
-        faithfulness_reason=f_reason,
-        answer_relevancy_reason=r_reason,
-        expected_abstention=False,
-        actual_abstention=state.abstained,
-        rewritten_query=state.rewritten_query,
-        answer_latency_ms=answer_latency_ms,
-        judge_latency_ms=judge_latency_ms,
-        eval_errors=errors,
+        faithfulness_metric=faithfulness_metric,
+        relevancy_metric=relevancy_metric,
     )
+    return result
+
+
+def evaluate_cases_with_recovery(
+    cases: list[GoldenEvalCase],
+    graph: Any,
+    mode: RetrievalMode,
+    faithfulness_metric: FaithfulnessMetric,
+    relevancy_metric: AnswerRelevancyMetric,
+    pause_s: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[EvalCaseResult]:
+    """Run all cases once, then perform at most one recovery pass for transient failures."""
+    pass1_records: list[tuple[GoldenEvalCase, EvalCaseResult, AgentState | None, bool]] = []
+
+    for idx, case in enumerate(cases, start=1):
+        print(f"[{idx}/{len(cases)}] Evaluating {case.id} ({mode})...", flush=True)
+        res, state, eligible = _evaluate_case_internal(
+            case=case,
+            graph=graph,
+            mode=mode,
+            faithfulness_metric=faithfulness_metric,
+            relevancy_metric=relevancy_metric,
+        )
+        pass1_records.append((case, res, state, eligible))
+        status_note = f" errors={res.eval_errors}" if res.eval_errors else ""
+        print(
+            f"[{idx}/{len(cases)}] {case.id} done: "
+            f"abstained={res.actual_abstention}, "
+            f"faithfulness={res.faithfulness_score}, "
+            f"relevancy={res.answer_relevancy_score}, "
+            f"answer_ms={res.answer_latency_ms}{status_note}",
+            flush=True,
+        )
+        if pause_s > 0 and idx < len(cases):
+            sleep_fn(pause_s)
+
+    final_results: list[EvalCaseResult] = []
+    for case, res, state, eligible in pass1_records:
+        if not eligible:
+            final_results.append(res)
+            continue
+
+        orig_diag = res.diagnostics or CaseDiagnostics(case_id=case.id)
+        print(
+            f"[RECOVERY] Retrying {case.id} (failed_operation={orig_diag.failed_operation}, "
+            f"status={orig_diag.http_status_code})...",
+            flush=True,
+        )
+        if pause_s > 0:
+            sleep_fn(pause_s)
+
+        if state is None:
+            recovered_res, _, _ = _evaluate_case_internal(
+                case=case,
+                graph=graph,
+                mode=mode,
+                faithfulness_metric=faithfulness_metric,
+                relevancy_metric=relevancy_metric,
+            )
+            rec_attempts = (orig_diag.attempts or 1) + (
+                recovered_res.diagnostics.attempts if recovered_res.diagnostics else 1
+            )
+            if not recovered_res.eval_errors:
+                recovered_res.diagnostics = CaseDiagnostics(
+                    case_id=case.id,
+                    failed_operation=orig_diag.failed_operation,
+                    http_status_code=orig_diag.http_status_code,
+                    attempts=rec_attempts,
+                    recovery_status="recovered",
+                    final_error_reason=None,
+                )
+            else:
+                recovered_res.diagnostics = CaseDiagnostics(
+                    case_id=case.id,
+                    failed_operation=orig_diag.failed_operation,
+                    http_status_code=(
+                        recovered_res.diagnostics.http_status_code
+                        if recovered_res.diagnostics
+                        else orig_diag.http_status_code
+                    ),
+                    attempts=rec_attempts,
+                    recovery_status="failed",
+                    final_error_reason="; ".join(recovered_res.eval_errors),
+                )
+            final_results.append(recovered_res)
+            continue
+
+        # Agent succeeded in Pass 1: retry only the missing metric(s) using original answer/context
+        retrieval_context = [doc.text for doc in state.retrieved_docs]
+        (
+            f_score,
+            f_reason,
+            r_score,
+            r_reason,
+            extra_judge_ms,
+            errors,
+            _op,
+            new_code,
+            new_attempts,
+            _is_tr,
+        ) = _measure_metrics(
+            case=case,
+            answer=state.answer,
+            retrieval_context=retrieval_context,
+            faithfulness_metric=faithfulness_metric,
+            relevancy_metric=relevancy_metric,
+            existing_faithfulness=(res.faithfulness_score, res.faithfulness_reason),
+            existing_relevancy=(res.answer_relevancy_score, res.answer_relevancy_reason),
+        )
+        total_attempts = (orig_diag.attempts or 1) + new_attempts
+        recovered_res = res.model_copy(
+            update={
+                "faithfulness_score": f_score,
+                "faithfulness_reason": f_reason,
+                "answer_relevancy_score": r_score,
+                "answer_relevancy_reason": r_reason,
+                "judge_latency_ms": res.judge_latency_ms + extra_judge_ms,
+                "eval_errors": errors,
+                "diagnostics": CaseDiagnostics(
+                    case_id=case.id,
+                    failed_operation=orig_diag.failed_operation,
+                    http_status_code=new_code if errors and new_code is not None else orig_diag.http_status_code,
+                    attempts=total_attempts,
+                    recovery_status="recovered" if not errors else "failed",
+                    final_error_reason="; ".join(errors) if errors else None,
+                ),
+            }
+        )
+        final_results.append(recovered_res)
+
+    return final_results
 
 
 def run_benchmark(
@@ -542,7 +844,7 @@ def run_benchmark(
         reranker=reranker,
     )
 
-    llm = _RateLimitedEvalLLM(settings=settings)
+    llm = create_eval_llm(settings=settings)
     judge_llm = GeminiDeepEvalJudge(llm=llm, model_name=settings.gemini_model)
     faithfulness_metric = FaithfulnessMetric(
         threshold=FAITHFULNESS_THRESHOLD,
@@ -565,27 +867,14 @@ def run_benchmark(
 
     warm_up_retriever(retriever, mode=mode)
 
-    results: list[EvalCaseResult] = []
-    for idx, case in enumerate(selected, start=1):
-        print(f"[{idx}/{len(selected)}] Evaluating {case.id} ({mode})...", flush=True)
-        res = evaluate_case(
-            case=case,
-            graph=graph,
-            mode=mode,
-            faithfulness_metric=faithfulness_metric,
-            relevancy_metric=relevancy_metric,
-        )
-        results.append(res)
-        print(
-            f"[{idx}/{len(selected)}] {case.id} done: "
-            f"abstained={res.actual_abstention}, "
-            f"faithfulness={res.faithfulness_score}, "
-            f"relevancy={res.answer_relevancy_score}, "
-            f"answer_ms={res.answer_latency_ms}",
-            flush=True,
-        )
-        if pause_s > 0 and idx < len(selected):
-            time.sleep(pause_s)
+    results = evaluate_cases_with_recovery(
+        cases=selected,
+        graph=graph,
+        mode=mode,
+        faithfulness_metric=faithfulness_metric,
+        relevancy_metric=relevancy_metric,
+        pause_s=pause_s,
+    )
 
     return aggregate_results(
         cases=results,
@@ -667,6 +956,21 @@ def main(argv: list[str] | None = None) -> int:
         is_partial=is_partial,
     )
 
+    if summary.gate.passed:
+        print("[EVAL_SUCCESS] Golden evaluation quality gate PASSED.", flush=True)
+    else:
+        if summary.total_evaluation_failures > 0:
+            print(
+                f"[PROVIDER_FAILURE] Evaluation recorded {summary.total_evaluation_failures} "
+                "failed or ungraded cases.",
+                flush=True,
+            )
+        else:
+            print(
+                "[QUALITY_THRESHOLD_FAILURE] Golden evaluation failed quality thresholds.",
+                flush=True,
+            )
+
     print(
         json.dumps(
             {
@@ -680,6 +984,8 @@ def main(argv: list[str] | None = None) -> int:
                 "median_answer_latency_ms": summary.median_answer_latency_ms,
                 "p95_answer_latency_ms": summary.p95_answer_latency_ms,
                 "total_evaluation_failures": summary.total_evaluation_failures,
+                "recovery_attempted_cases": summary.recovery_attempted_cases,
+                "recovered_cases": summary.recovered_cases,
                 "gate_passed": summary.gate.passed,
                 "failure_reasons": summary.gate.failure_reasons,
                 "reports": [str(p) for p in paths],

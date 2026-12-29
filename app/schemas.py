@@ -8,6 +8,21 @@ RetrievalMode = Literal["hybrid_rerank", "dense_only"]
 class ExternalServiceError(RuntimeError):
     """Raised when an external dependency (Qdrant, embeddings, reranker, Gemini) fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str | None = None,
+        status_code: int | None = None,
+        attempts: int = 1,
+        error_category: str = "provider_error",
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.status_code = status_code
+        self.attempts = attempts
+        self.error_category = error_category
+
 
 class IngestResponse(BaseModel):
     """Response contract for POST /ingest."""

@@ -7,11 +7,15 @@ import pytest
 
 from evals.compare_modes import compare_reports, format_comparison_table
 from evals.run_eval import (
+    FAITHFULNESS_THRESHOLD,
+    RELEVANCY_THRESHOLD,
+    REQUIRED_UNANSWERABLE_ABSTENTIONS,
     DatasetValidationError,
     EvalCaseResult,
     GoldenEvalCase,
     aggregate_results,
     evaluate_case,
+    evaluate_cases_with_recovery,
     evaluate_gate,
     load_and_validate_dataset,
 )
@@ -298,3 +302,247 @@ def test_evaluate_case_collects_retrieval_context_and_handles_judge_error() -> N
     err_res = evaluate_case(case, graph, "hybrid_rerank", _MetricOk(0.95, "faithful"), _MetricFail())
     assert err_res.answer_relevancy_score is None
     assert any("AnswerRelevancyMetric failed" in e for e in err_res.eval_errors)
+
+
+def test_recovery_pass_skips_successful_and_low_scoring_cases() -> None:
+    from app.graph import GradeDecision, GroundedAnswer, RouteDecision, build_graph
+    from app.schemas import ExternalServiceError, RetrievedChunk
+
+    agent_calls: list[str] = []
+
+    class _Ret:
+        def retrieve(self, query: str, mode: str = "hybrid_rerank") -> list[RetrievedChunk]:
+            return [RetrievedChunk(source="oomkilled.md", section="Exit Code 137", text="fact", score=0.9)]
+
+    class _LLM:
+        def route_query(self, question: str) -> RouteDecision:
+            agent_calls.append(question)
+            return RouteDecision(route="retrieve")
+
+        def grade_documents(self, question: str, docs: list[RetrievedChunk]) -> GradeDecision:
+            return GradeDecision(relevant=True)
+
+        def rewrite_query(self, question: str) -> str:
+            return question
+
+        def generate_answer(self, question: str, docs: list[RetrievedChunk]) -> GroundedAnswer:
+            return GroundedAnswer(answer="Answer", evidence_ids=["E1"])
+
+    class _LowScoreMetric:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.score = 0.2
+            self.reason = "low score"
+
+        def measure(self, test_case: object) -> None:
+            self.calls += 1
+
+    graph = build_graph(retriever=_Ret(), llm=_LLM())
+    f_metric = _LowScoreMetric()
+    r_metric = _LowScoreMetric()
+    cases = [
+        GoldenEvalCase(
+            id="KG-01",
+            question="Q1",
+            expected_facts=["f1"],
+            expected_sources=["oomkilled.md"],
+            should_abstain=False,
+        ),
+        GoldenEvalCase(
+            id="KG-02",
+            question="Q2",
+            expected_facts=["f2"],
+            expected_sources=["oomkilled.md"],
+            should_abstain=False,
+        ),
+    ]
+
+    results = evaluate_cases_with_recovery(
+        cases=cases,
+        graph=graph,
+        mode="hybrid_rerank",
+        faithfulness_metric=f_metric,  # type: ignore[arg-type]
+        relevancy_metric=r_metric,  # type: ignore[arg-type]
+        pause_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+
+    assert len(agent_calls) == 2
+    assert f_metric.calls == 2
+    assert r_metric.calls == 2
+    assert all(r.diagnostics.recovery_status == "not_needed" for r in results)
+    assert all(r.faithfulness_score == pytest.approx(0.2) for r in results)
+
+
+def test_recovery_pass_retries_only_missing_metric_or_transient_agent_failure() -> None:
+    from app.graph import GradeDecision, GroundedAnswer, RouteDecision, build_graph
+    from app.schemas import ExternalServiceError, RetrievedChunk
+
+    agent_attempts_by_q: dict[str, int] = {}
+
+    class _Ret:
+        def retrieve(self, query: str, mode: str = "hybrid_rerank") -> list[RetrievedChunk]:
+            return [RetrievedChunk(source="oomkilled.md", section="Exit Code 137", text="fact", score=0.9)]
+
+    class _LLM:
+        def route_query(self, question: str) -> RouteDecision:
+            agent_attempts_by_q[question] = agent_attempts_by_q.get(question, 0) + 1
+            if question == "Q-agent-fail" and agent_attempts_by_q[question] == 1:
+                raise ExternalServiceError(
+                    "Gemini structured call failed: ServerError",
+                    operation="route_query",
+                    status_code=503,
+                    attempts=6,
+                    error_category="transient_provider",
+                )
+            return RouteDecision(route="retrieve")
+
+        def grade_documents(self, question: str, docs: list[RetrievedChunk]) -> GradeDecision:
+            return GradeDecision(relevant=True)
+
+        def rewrite_query(self, question: str) -> str:
+            return question
+
+        def generate_answer(self, question: str, docs: list[RetrievedChunk]) -> GroundedAnswer:
+            return GroundedAnswer(answer=f"Answer for {question}", evidence_ids=["E1"])
+
+    class _FaithMetric:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.score: float | None = 0.95
+            self.reason: str | None = "ok"
+
+        def measure(self, test_case: object) -> None:
+            self.calls.append(getattr(test_case, "input"))
+            self.score = 0.95
+
+    class _RelMetric:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.score: float | None = None
+            self.reason: str | None = None
+            self._failed_once = False
+
+        def measure(self, test_case: object) -> None:
+            q = getattr(test_case, "input")
+            self.calls.append(q)
+            if q == "Q-judge-fail" and not self._failed_once:
+                self._failed_once = True
+                raise ExternalServiceError(
+                    "Gemini structured call failed: ServerError",
+                    operation="judge.answer_relevancy",
+                    status_code=503,
+                    attempts=6,
+                    error_category="transient_provider",
+                )
+            self.score = 0.90
+            self.reason = "recovered"
+
+    graph = build_graph(retriever=_Ret(), llm=_LLM())
+    f_metric = _FaithMetric()
+    r_metric = _RelMetric()
+
+    cases = [
+        GoldenEvalCase(
+            id="KG-01",
+            question="Q-agent-fail",
+            expected_facts=["f1"],
+            expected_sources=["oomkilled.md"],
+            should_abstain=False,
+        ),
+        GoldenEvalCase(
+            id="KG-02",
+            question="Q-judge-fail",
+            expected_facts=["f2"],
+            expected_sources=["oomkilled.md"],
+            should_abstain=False,
+        ),
+    ]
+
+    results = evaluate_cases_with_recovery(
+        cases=cases,
+        graph=graph,
+        mode="hybrid_rerank",
+        faithfulness_metric=f_metric,  # type: ignore[arg-type]
+        relevancy_metric=r_metric,  # type: ignore[arg-type]
+        pause_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+
+    by_id = {r.id: r for r in results}
+    # KG-01 recovered on agent re-run
+    assert by_id["KG-01"].faithfulness_score == pytest.approx(0.95)
+    assert by_id["KG-01"].answer_relevancy_score == pytest.approx(0.90)
+    assert by_id["KG-01"].diagnostics.recovery_status == "recovered"
+    assert by_id["KG-01"].diagnostics.http_status_code == 503
+
+    # KG-02 kept original answer and did NOT rerun agent or faithfulness metric
+    assert agent_attempts_by_q["Q-judge-fail"] == 1
+    assert f_metric.calls.count("Q-judge-fail") == 1
+    assert r_metric.calls.count("Q-judge-fail") == 2
+    assert by_id["KG-02"].answer_relevancy_score == pytest.approx(0.90)
+    assert by_id["KG-02"].diagnostics.recovery_status == "recovered"
+
+
+def test_persistent_failure_after_recovery_fails_gate_and_thresholds_unchanged() -> None:
+    from app.graph import GradeDecision, GroundedAnswer, RouteDecision, build_graph
+    from app.schemas import ExternalServiceError, RetrievedChunk
+
+    assert FAITHFULNESS_THRESHOLD == pytest.approx(0.85)
+    assert RELEVANCY_THRESHOLD == pytest.approx(0.80)
+    assert REQUIRED_UNANSWERABLE_ABSTENTIONS == 2
+
+    class _Ret:
+        def retrieve(self, query: str, mode: str = "hybrid_rerank") -> list[RetrievedChunk]:
+            return [RetrievedChunk(source="oomkilled.md", section="Exit Code 137", text="fact", score=0.9)]
+
+    class _AlwaysFailLLM:
+        def route_query(self, question: str) -> RouteDecision:
+            raise ExternalServiceError(
+                "Gemini structured call failed: ServerError",
+                operation="route_query",
+                status_code=503,
+                attempts=6,
+                error_category="transient_provider",
+            )
+
+        def grade_documents(self, question: str, docs: list[RetrievedChunk]) -> GradeDecision:
+            return GradeDecision(relevant=True)
+
+        def rewrite_query(self, question: str) -> str:
+            return question
+
+        def generate_answer(self, question: str, docs: list[RetrievedChunk]) -> GroundedAnswer:
+            return GroundedAnswer(answer="x", evidence_ids=["E1"])
+
+    class _MetricOk:
+        score = 1.0
+        reason = "ok"
+
+        def measure(self, test_case: object) -> None:
+            return None
+
+    graph = build_graph(retriever=_Ret(), llm=_AlwaysFailLLM())
+    case = GoldenEvalCase(
+        id="KG-03",
+        question="Q3",
+        expected_facts=["f3"],
+        expected_sources=["oomkilled.md"],
+        should_abstain=False,
+    )
+    results = evaluate_cases_with_recovery(
+        cases=[case],
+        graph=graph,
+        mode="hybrid_rerank",
+        faithfulness_metric=_MetricOk(),  # type: ignore[arg-type]
+        relevancy_metric=_MetricOk(),  # type: ignore[arg-type]
+        pause_s=0.0,
+        sleep_fn=lambda _: None,
+    )
+    assert results[0].diagnostics.recovery_status == "failed"
+    assert results[0].diagnostics.http_status_code == 503
+    assert results[0].eval_errors
+
+    summary = aggregate_results(results, mode="hybrid_rerank", warmup_performed=True)
+    gate = evaluate_gate(summary)
+    assert gate.passed is False

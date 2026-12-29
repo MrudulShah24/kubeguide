@@ -59,6 +59,7 @@ jobs:
   golden-eval-gate:
     name: Golden Evaluation Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: [unit-tests, detect-eval-changes]
     if: |
       github.event_name != 'pull_request' &&
@@ -66,6 +67,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Preflight check for GEMINI_API_KEY
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "$GEMINI_API_KEY" ]; then
+            echo "::error::GEMINI_API_KEY secret is missing or empty."
+            exit 1
+          fi
+          echo "GEMINI_API_KEY secret is configured."
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -96,12 +107,15 @@ jobs:
         run: |
           python -c "from app.config import get_settings; from app.ingest import ingest_runbooks; print(ingest_runbooks(get_settings()))"
 
+      - name: Clear stale baseline reports before live run
+        run: rm -f evals/report.json evals/reports/*.json
+
       - name: Run Golden Evaluation Gate (hybrid_rerank)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           QDRANT_URL: http://localhost:6333
-        run: python -m evals.run_eval --mode hybrid_rerank
+        run: python -m evals.run_eval --mode hybrid_rerank --pause-s 3.0
 
       - name: Upload evaluation reports
         if: always()
