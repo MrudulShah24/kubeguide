@@ -1,5 +1,7 @@
 # KubeGuide — Self-Evaluating Enterprise Knowledge Agent
 
+[![KubeGuide CI](https://github.com/MrudulShah24/kubeguide/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MrudulShah24/kubeguide/actions/workflows/ci.yml)
+
 ## 1. Project Overview
 **KubeGuide** is a cloud-native Retrieval-Augmented Generation (RAG) troubleshooting assistant over curated Kubernetes and AWS incident runbooks. It combines heading-aware Markdown ingestion, hybrid dense + sparse BM25 retrieval with cross-encoder reranking, a stateless single-turn LangGraph agent with bounded query rewriting and abstention, live OpenTelemetry tracing to Arize Phoenix, and an automated DeepEval quality gate in GitHub Actions.
 
@@ -51,7 +53,12 @@ KubeGuide addresses these issues through a modular, testable pipeline:
 
 ---
 
-## 6. Architecture Diagram
+## 6. System Architecture
+
+![KubeGuide System Architecture](docs/images/Architecture.png)
+
+<details>
+<summary>Technical Flowchart (Mermaid): Component Interfaces, Ports &amp; Retrieval Paths</summary>
 
 ```mermaid
 flowchart TD
@@ -76,10 +83,12 @@ flowchart TD
     Grade -->|"weak & attempts == 1"| Abstain["abstain<br/>(abstained = true)"]
 ```
 
+</details>
+
 ---
 
 ## 7. Runbook Ingestion Pipeline
-Implemented in [app/ingest.py](file:///c:/kubeguide/app/ingest.py):
+Implemented in [app/ingest.py](app/ingest.py):
 - Reads `.md` and `.txt` files only from `RUNBOOKS_DIR` (`data/runbooks`, currently `12` Markdown runbooks).
 - Parses ATX headings (`#`–`######`) while ignoring `#` comment lines inside fenced code blocks (` ``` ` / `~~~`).
 - Splits each section into atomic prose paragraphs and fenced code blocks, packing blocks up to `CHUNK_SIZE` (`800` chars) with `CHUNK_OVERLAP=0` while keeping CLI code blocks intact (`0` split code fences across all `52` chunks; min `106`, max `784`, average `510.5` chars).
@@ -108,7 +117,10 @@ When `mode="hybrid_rerank"`:
 ---
 
 ## 10. LangGraph Agent Workflow
-Implemented in [app/graph.py](file:///c:/kubeguide/app/graph.py) using explicit `AgentState` ([app/schemas.py](file:///c:/kubeguide/app/schemas.py)):
+
+![KubeGuide LangGraph Agent Workflow](docs/images/Agent-Workflow.png)
+
+Implemented in [app/graph.py](app/graph.py) using explicit `AgentState` ([app/schemas.py](app/schemas.py)):
 1. **`route_query`**: Classifies pure greetings/thanks/assistant-meta queries as `direct`; routes all technical, account-specific, or unknown-service questions to `retrieve`.
 2. **`retrieve`**: Queries using `rewritten_query or question`, preserving both the original `question` and `mode`.
 3. **`grade_docs`**: Evaluates via Gemini structured output (`GradeDecision`) whether retrieved chunks contain sufficient concrete evidence for the original `question`.
@@ -127,7 +139,7 @@ Implemented in [app/graph.py](file:///c:/kubeguide/app/graph.py) using explicit 
 ---
 
 ## 12. Observability Using Phoenix
-Implemented in [app/telemetry.py](file:///c:/kubeguide/app/telemetry.py):
+Implemented in [app/telemetry.py](app/telemetry.py):
 - Initializes `TracerProvider` once idempotently (`service.name="kubeguide-api"`, `openinference.project.name="kubeguide"`), exporting over OTLP gRPC to `PHOENIX_COLLECTOR_ENDPOINT` (`http://phoenix:4317` in Docker, `http://localhost:4317` locally).
 - Emits child spans only for executed steps (`ask_request`, `route_query`, `retrieve`, `dense_search`, `sparse_search`, `reciprocal_rank_fusion`, `flashrank_rerank`, `grade_docs`, `rewrite_query`, `generate_cited_answer`, `abstain`).
 - Records retrieval mode, document counts, source filenames, scores, score type, rewrite attempts, abstention status, model name, token counts (`llm.token_count.*`), duration, and error status—never recording API keys or user question text.
@@ -136,7 +148,7 @@ Implemented in [app/telemetry.py](file:///c:/kubeguide/app/telemetry.py):
 ---
 
 ## 13. Evaluation Methodology
-Implemented in [evals/run_eval.py](file:///c:/kubeguide/evals/run_eval.py) using [data/golden_eval.json](file:///c:/kubeguide/data/golden_eval.json):
+Implemented in [evals/run_eval.py](evals/run_eval.py) using [data/golden_eval.json](data/golden_eval.json):
 - **Dataset:** `12` unique cases (`10` answerable `KG-01`–`KG-10`, `2` unanswerable `KG-11`–`KG-12`), validated against `data/runbooks/` (`52` indexed chunks across `12` Markdown runbooks) and never ingested into Qdrant.
 - **Model & Judge:** `gemini-3.5-flash-lite` serves as both the agent LLM and the DeepEval judge (`GeminiDeepEvalJudge` using `FaithfulnessMetric` and `AnswerRelevancyMetric`, `async_mode=False`, `temperature=0.0`).
 - **Warmup:** Preloads FastEmbed/FlashRank models and runs one warmup retrieval query before timing the 12 cases.
@@ -149,8 +161,12 @@ Implemented in [evals/run_eval.py](file:///c:/kubeguide/evals/run_eval.py) using
 
 ---
 
-## 14. Actual Benchmark Comparison
-Baseline reports preserved in [evals/reports/dense_only_report.json](file:///c:/kubeguide/evals/reports/dense_only_report.json) and [evals/reports/hybrid_rerank_report.json](file:///c:/kubeguide/evals/reports/hybrid_rerank_report.json) (`gemini-3.5-flash-lite`, `12` cases, `52` chunks, warmup enabled):
+## 14. Evaluation Results
+
+### Paired Baseline Benchmark Comparison
+![Dense and Hybrid Retrieval Benchmark](docs/images/Benchmark.png)
+
+Original paired baseline reports preserved in [evals/reports/dense_only_report.json](evals/reports/dense_only_report.json) and [evals/reports/hybrid_rerank_report.json](evals/reports/hybrid_rerank_report.json) (`gemini-3.5-flash-lite`, `12` cases, `52` chunks, warmup enabled):
 
 | Metric | `dense_only` | `hybrid_rerank` | Delta (`hybrid - dense`) |
 |---|---:|---:|---:|
@@ -163,12 +179,25 @@ Baseline reports preserved in [evals/reports/dense_only_report.json](file:///c:/
 | Median Latency (ms) | `12619.0` | `12730.0` | `+111.0 ms` |
 | P95 Latency (ms) | `33857.0` | `28987.0` | `-4870.0 ms` |
 
-> **Observed note:** On this 12-case run, `dense_only` scored higher Answer Relevancy (`1.0000` vs. `0.9000`) because `KG-02` in `hybrid_rerank` gave a brief answer that omitted mirroring the prompt's phrase *"before rotating credentials"*, receiving `0.0` from DeepEval's `AnswerRelevancyMetric`. Additionally, free-tier Gemini `429` RPM backoff waits inside the eval runner inflated `dense_only` latency on `KG-04` and `KG-11`.
+> **Observed note on the paired baseline:** On this initial 12-case comparison run, `dense_only` scored higher Answer Relevancy (`1.0000` vs. `0.9000`) because `KG-02` in `hybrid_rerank` gave a brief answer that omitted mirroring the prompt's phrase *"before rotating credentials"*, receiving `0.0` from DeepEval's `AnswerRelevancyMetric`. Additionally, free-tier Gemini `429` RPM backoff waits inside the eval runner inflated `dense_only` latency on `KG-04` and `KG-11`.
+
+### Latest Successful CI Evaluation (`b1f45bf`)
+Following answer-completeness prompt refinements, bounded Gemini `429`/`503` evaluation retry handling, model-cache persistence, and startup warm-up, the latest GitHub Actions CI run on commit `b1f45bf` passed both jobs:
+
+| Gate Check | Result | Threshold / Requirement |
+|---|---|---|
+| Offline unit tests (`pytest`) | `54 passed` | `0` failures |
+| Mean Faithfulness (`hybrid_rerank`) | `1.0000` | `>= 0.85` |
+| Mean Answer Relevancy (`hybrid_rerank`) | `1.0000` | `>= 0.80` |
+| Unanswerable Abstentions | `2/2` | `2/2` (`abstained: true`) |
+| Evaluation Failures | `0` | `0` |
+
+> **Distinction from baseline:** The `1.0` Faithfulness / `1.0` Answer Relevancy result reflects the latest live `hybrid_rerank` Golden Evaluation Gate run in GitHub Actions (`b1f45bf`), whereas the paired `dense_only` vs. `hybrid_rerank` comparison table and `Benchmark.png` document the preserved Milestone 4 baseline reports.
 
 ---
 
 ## 15. CI Quality Gates
-Defined in [.github/workflows/ci.yml](file:///c:/kubeguide/.github/workflows/ci.yml):
+Defined in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 - **Job 1 (`unit-tests`)**: Runs on every `pull_request`, `push`, and `workflow_dispatch` on Python `3.12` using mocked unit tests (`pytest -v`) with zero API keys, Docker, or model downloads.
 - **Job 2 (`golden-eval-gate`)**: Runs on `workflow_dispatch` and `push` events touching `app/` or `data/` (never on pull requests). Starts Qdrant, waits for readiness, ingests `data/runbooks/`, runs `python -m evals.run_eval --mode hybrid_rerank`, enforces:
   - Mean faithfulness `>= 0.85`
@@ -205,6 +234,11 @@ kubeguide/
 ├── data/
 │   ├── golden_eval.json
 │   └── runbooks/               # 12 curated Kubernetes & AWS markdown runbooks
+├── docs/
+│   └── images/
+│       ├── Agent-Workflow.png
+│       ├── Architecture.png
+│       └── Benchmark.png
 ├── ui/
 │   ├── __init__.py
 │   └── app.py
@@ -247,7 +281,7 @@ python -m venv .venv
 ---
 
 ## 19. Environment Configuration
-Copy [.env.example](file:///c:/kubeguide/.env.example) to `.env` (never commit `.env`):
+Copy [.env.example](.env.example) to `.env` (never commit `.env`):
 ```powershell
 Copy-Item .env.example .env
 ```
@@ -345,14 +379,13 @@ In your GitHub repository:
 ## 25. Limitations
 - **Small evaluation benchmark:** `data/golden_eval.json` contains `12` cases (`10` answerable, `2` unanswerable) over `12` runbooks (`52` chunks), which is a focused mini-project corpus rather than an exhaustive enterprise benchmark.
 - **Same-family generator and judge:** Gemini (`gemini-3.5-flash-lite`) acts as both generator and DeepEval judge, which can introduce shared model preferences.
-- **Dense-only relevancy on this baseline:** In the verified 12-case run, `dense_only` scored higher Answer Relevancy (`1.0000`) than `hybrid_rerank` (`0.9000`) due to phrasing on `KG-02`.
-- **Rate-limit sensitivity:** Free-tier Gemini RPM throttling (`429`) increases evaluation runtime and latency variance when backoff triggers.
+- **Paired baseline relevancy gap:** In the preserved Milestone 4 paired comparison (`Benchmark.png`), `dense_only` scored higher Answer Relevancy (`1.0000`) than `hybrid_rerank` (`0.9000`) due to phrasing on `KG-02`.
+- **Rate-limit & API latency sensitivity:** External Gemini API response times and free-tier RPM throttling (`429` / transient `503`) remain the primary source of end-to-end latency variance.
 - **Single-turn stateless scope:** No user auth, multi-tenancy, PDF OCR, or multi-turn chat memory (by design).
 
 ---
 
 ## 26. Future Improvements
-- Add an independent cross-provider or human-annotated evaluation pass for college/benchmark validation.
-- Expand the runbook corpus and golden dataset beyond 12 cases (including multi-hop incidents).
-- Pre-warm FastEmbed and FlashRank models during FastAPI `lifespan` startup to eliminate cold first-request latency.
-- Generate visual architecture and evaluation comparison charts for the project report (Milestone 5B).
+- Add an independent cross-provider or human-annotated evaluation pass to remove single-family generator/judge bias.
+- Expand the runbook corpus and golden dataset beyond 12 cases (including multi-hop Kubernetes/AWS incidents).
+- Run a fresh paired `dense_only` vs. `hybrid_rerank` comparison under controlled non-throttled quotas for latency benchmarking.
