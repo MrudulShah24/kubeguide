@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import SpanExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from qdrant_client import QdrantClient
 
@@ -9,7 +9,7 @@ from app.config import Settings
 from app.graph import GradeDecision, GroundedAnswer, RouteDecision
 from app.main import create_app
 from app.retrieval import Retriever
-from app.schemas import RetrievalMode, RetrievedChunk
+from app.schemas import RetrievedChunk
 from app.telemetry import init_telemetry
 from tests.test_ingest import FakeEmbedder
 from tests.test_retrieval import _FakeEmbedder as _FakeQueryEmbedder
